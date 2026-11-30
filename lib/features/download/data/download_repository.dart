@@ -13,6 +13,7 @@ import '../domain/models/download_task.dart';
 import '../domain/services/tag_write_service.dart';
 import '../../player/domain/models/song.dart';
 import '../../player/domain/models/lyric_line.dart';
+import '../../player/domain/services/lyric_parser.dart';
 
 typedef UrlFetcher = Future<String?> Function(DownloadTask task);
 typedef TagWriteOptionsFetcher = TagWriteOptions Function();
@@ -675,10 +676,34 @@ class DownloadRepository {
               final lyricResult = await _lyricResultFetcher!(songForTag);
               debugPrint('[DownloadRepository] 歌词获取结果: lrc=${lyricResult?.lrc != null ? "has ${lyricResult!.lrc!.length} chars" : "null"}, crlyric=${lyricResult?.crlyric != null ? "has ${lyricResult!.crlyric!.length} chars" : "null"}');
               if (lyricResult != null) {
-                // 优先使用逐字歌词（crlyric），否则使用标准歌词（lrc）
-                final preferredLyric = tagOpts.lyricFormat == 'word-by-word'
-                    ? (lyricResult.crlyric?.isNotEmpty == true ? lyricResult.crlyric : lyricResult.lrc)
-                    : lyricResult.lrc;
+                // 对齐 CeruMusic：搜索结果自带的逐字歌词优先保留，
+                // 不能被一次「只拿到普通 LRC」的补取请求覆盖掉。
+                String? firstNonEmpty(Iterable<String?> values) {
+                  for (final value in values) {
+                    if (value != null && value.isNotEmpty) return value;
+                  }
+                  return null;
+                }
+
+                final candidates = <String?>[
+                  lyricResult.crlyric,
+                  lyricResult.lrc,
+                  songForTag.lrc,
+                ];
+                String? preferredLyric;
+                if (tagOpts.lyricFormat == 'word-by-word') {
+                  for (final candidate in candidates) {
+                    if (hasWordLyric(candidate)) {
+                      preferredLyric = candidate;
+                      break;
+                    }
+                  }
+                }
+                preferredLyric ??= tagOpts.lyricFormat == 'word-by-word'
+                    ? firstNonEmpty(candidates)
+                    : (lyricResult.lrc?.isNotEmpty == true
+                        ? lyricResult.lrc
+                        : songForTag.lrc);
                 if (preferredLyric != null && preferredLyric.isNotEmpty) {
                   songForTag = songForTag.copyWith(lrc: preferredLyric);
                 }

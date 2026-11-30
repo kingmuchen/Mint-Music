@@ -54,27 +54,29 @@ class TagWriteService {
         }
       }
 
-      if (downloadLyrics && songInfo.lrc != null && songInfo.lrc!.isNotEmpty) {
+      // 对齐 CeruMusic：先按目标格式导出一份歌词文本，内嵌标签与旁车
+      // 文件共用同一份内容，避免两份歌词一个逐字、一个普通。
+      String? lyricText;
+      if ((lyrics || downloadLyrics) &&
+          songInfo.lrc != null &&
+          songInfo.lrc!.isNotEmpty) {
+        lyricText = lyricFormat == 'word-by-word'
+            ? _convertLrcFormat(songInfo.lrc!)
+            : _convertToStandardLrc(songInfo.lrc!);
+        if (lyricText.isEmpty) lyricText = null;
+      }
+
+      if (downloadLyrics && lyricText != null) {
         try {
           final lrcPath = '$dirName${Platform.pathSeparator}$baseName.lrc';
-          final lrcContent = lyricFormat == 'word-by-word'
-              ? _convertLrcFormat(songInfo.lrc!)
-              : _convertToStandardLrc(songInfo.lrc!);
-          if (lrcContent.isNotEmpty) {
-            await File(lrcPath).writeAsString(lrcContent);
-            debugPrint('[TagWriteService] 歌词文件已保存: $lrcPath');
-          }
+          await File(lrcPath).writeAsString(lyricText);
+          debugPrint('[TagWriteService] 歌词文件已保存: $lrcPath');
         } catch (e) {
           debugPrint('[TagWriteService] 单独下载歌词文件失败: $e');
         }
       }
 
-      String? lrcToEmbed;
-      if (lyrics && songInfo.lrc != null && songInfo.lrc!.isNotEmpty) {
-        lrcToEmbed = lyricFormat == 'word-by-word'
-            ? _convertLrcFormat(songInfo.lrc!)
-            : _convertToStandardLrc(songInfo.lrc!);
-      }
+      final String? lrcToEmbed = lyrics ? lyricText : null;
 
       // 对齐 CeruMusic: basic info 始终写入（title, artist, album, albumArtist）
       final useBasicInfo = basicInfo;
@@ -236,19 +238,28 @@ class TagWriteService {
     return '.jpg';
   }
 
-  /// 逐字歌词格式转换：
-  /// - word-by-word 模式：将 YRC/QRC/KRC 格式转换为增强 LRC 格式
-  ///   （`[mm:ss.ms]<mm:ss.ms>text`），兼容其他播放器
-  /// - 标准模式：清洗为标准 LRC，保证任意播放器都显示干净歌词
+  /// 逐字歌词格式转换（对齐 CeruMusic 的统一导出链路）：
+  /// - 先用与在线播放相同的 [parseLyricAuto] 识别 QRC / YRC / KRC / LRCx /
+  ///   MRC / TTML / v2 CrLyric JSON 等格式；
+  /// - 只要解析结果含词级时间轴，就导出为增强 LRC（逐字 LRC），
+  ///   这样下载后从标签或旁车文件读回仍能逐字显示；
+  /// - 没有词级时间轴时才降级为标准 LRC。
   String _convertLrcFormat(String lrc) {
-    // 如果已经是增强 LRC 格式，直接保留
-    if (isEnhancedLrcFormat(lrc)) {
-      return lrc;
+    if (lrc.isEmpty) return '';
+
+    // 已经是增强 LRC：原样保留，避免重复解析丢失翻译等附加信息。
+    if (isEnhancedLrcFormat(lrc)) return lrc;
+
+    final parsed = parseLyricAuto(lrc);
+    if (parsed.any((line) => line.isYrc)) {
+      final exported = exportEnhancedLrc(parsed);
+      if (exported.isNotEmpty) return exported;
     }
-    // 尝试解析为逐字格式并转换为增强 LRC
-    final converted = _convertWordByWordToEnhancedLrc(lrc);
-    if (converted.isNotEmpty) return converted;
-    // 其他格式转换为标准 LRC
+
+    // 老版本内置源可能返回正则能识别但统一解析器未覆盖的方言。
+    final legacy = _convertWordByWordToEnhancedLrc(lrc);
+    if (legacy.isNotEmpty) return legacy;
+
     return _convertToStandardLrc(lrc);
   }
 

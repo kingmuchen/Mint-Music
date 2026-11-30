@@ -7,8 +7,10 @@ import '../../core/theme/theme_provider.dart';
 import '../../core/utils/responsive_layout.dart';
 import '../../features/player/presentation/mini_player.dart';
 import '../../features/player/application/playback_controller.dart';
+import '../../features/player/application/lyric_controller.dart';
 import '../../features/player/domain/services/cover_color_extractor.dart';
 import '../../features/download/application/download_providers.dart';
+import '../../features/plugin/presentation/plugin_ui_bridge.dart';
 import '../../features/settings/application/update_providers.dart';
 import '../../features/settings/presentation/update_dialog.dart';
 
@@ -28,11 +30,36 @@ class _NavItem {
 }
 
 const _navItems = [
-  _NavItem(icon: Icons.explore_outlined, activeIcon: Icons.explore, label: '发现', route: '/discover'),
-  _NavItem(icon: Icons.library_music_outlined, activeIcon: Icons.library_music, label: '歌单', route: '/library'),
-  _NavItem(icon: Icons.folder_outlined, activeIcon: Icons.folder, label: '本地', route: '/local'),
-  _NavItem(icon: Icons.download_outlined, activeIcon: Icons.download, label: '下载', route: '/download'),
-  _NavItem(icon: Icons.settings_outlined, activeIcon: Icons.settings, label: '设置', route: '/settings'),
+  _NavItem(
+    icon: Icons.explore_outlined,
+    activeIcon: Icons.explore,
+    label: '发现',
+    route: '/discover',
+  ),
+  _NavItem(
+    icon: Icons.library_music_outlined,
+    activeIcon: Icons.library_music,
+    label: '歌单',
+    route: '/library',
+  ),
+  _NavItem(
+    icon: Icons.folder_outlined,
+    activeIcon: Icons.folder,
+    label: '本地',
+    route: '/local',
+  ),
+  _NavItem(
+    icon: Icons.download_outlined,
+    activeIcon: Icons.download,
+    label: '下载',
+    route: '/download',
+  ),
+  _NavItem(
+    icon: Icons.settings_outlined,
+    activeIcon: Icons.settings,
+    label: '设置',
+    route: '/settings',
+  ),
 ];
 
 class AppShell extends ConsumerStatefulWidget {
@@ -75,7 +102,10 @@ class _AppShellState extends ConsumerState<AppShell> {
 
   @override
   Widget build(BuildContext context) {
-    ref.listen<DownloadNotification?>(downloadNotificationProvider, (prev, next) {
+    ref.listen<DownloadNotification?>(downloadNotificationProvider, (
+      prev,
+      next,
+    ) {
       if (next != null && mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
@@ -92,6 +122,14 @@ class _AppShellState extends ConsumerState<AppShell> {
     // 用户再打开全屏播放页/歌词页时颜色已就绪，冷启动不出现
     // 「先默认色再换主题色」的跳变。
     ref.watch(currentCoverColorProvider);
+
+    // 预热歌词控制器（ CeruMusic 的「起播即加载歌词」）：
+    // lyricControllerProvider 是懒创建的，若等到用户打开歌词页才创建，
+    // 首次播放的歌词请求会被推迟整个导航阶段，表现为「打开歌词页才开始加载」。
+    // 这里在 AppShell 常驻期间 watch 它的 notifier（notifier 实例恒定，不随
+    // state 变化触发重建），使其内部的切歌监听从启动起就生效：setQueue 一
+    // 设置 currentSong，歌词即与音频 URL / 封面并行开始加载。
+    ref.watch(lyricControllerProvider.notifier);
     final isSettingsPage = widget.navigationShell.currentIndex == 4;
     final showSidebar = ResponsiveLayout.shouldShowSidebar(context);
     final isTablet = ResponsiveLayout.isTablet(context);
@@ -108,18 +146,15 @@ class _AppShellState extends ConsumerState<AppShell> {
       backgroundColor: colors.background,
       body: Stack(
         children: [
-          RepaintBoundary(
-            child: widget.navigationShell,
-          ),
+          RepaintBoundary(child: widget.navigationShell),
           if (!isSettingsPage)
             Positioned(
               left: 0,
               right: 0,
               bottom: 5,
-              child: RepaintBoundary(
-                child: const MiniPlayer(),
-              ),
+              child: RepaintBoundary(child: const MiniPlayer()),
             ),
+          const PluginUiBridge(),
         ],
       ),
       bottomNavigationBar: RepaintBoundary(
@@ -280,18 +315,15 @@ class _AppShellState extends ConsumerState<AppShell> {
           Expanded(
             child: Stack(
               children: [
-                RepaintBoundary(
-                  child: widget.navigationShell,
-                ),
+                RepaintBoundary(child: widget.navigationShell),
                 if (!isSettingsPage)
                   Positioned(
                     left: 0,
                     right: 0,
                     bottom: 5,
-                    child: RepaintBoundary(
-                      child: const MiniPlayer(),
-                    ),
+                    child: RepaintBoundary(child: const MiniPlayer()),
                   ),
+                const PluginUiBridge(),
               ],
             ),
           ),
@@ -335,8 +367,9 @@ class _SidebarNavItem extends StatelessWidget {
               vertical: 12,
             ),
             child: Row(
-              mainAxisAlignment:
-                  isExpanded ? MainAxisAlignment.start : MainAxisAlignment.center,
+              mainAxisAlignment: isExpanded
+                  ? MainAxisAlignment.start
+                  : MainAxisAlignment.center,
               children: [
                 Icon(
                   isActive ? item.activeIcon : item.icon,
@@ -350,7 +383,9 @@ class _SidebarNavItem extends StatelessWidget {
                       context.tr(item.label),
                       style: TextStyle(
                         fontSize: 14,
-                        fontWeight: isActive ? FontWeight.w600 : FontWeight.w400,
+                        fontWeight: isActive
+                            ? FontWeight.w600
+                            : FontWeight.w400,
                         color: isActive ? colors.primary : colors.textSecondary,
                       ),
                     ),

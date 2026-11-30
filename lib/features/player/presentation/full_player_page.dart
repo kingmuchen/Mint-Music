@@ -150,7 +150,9 @@ class _FullPlayerPageState extends ConsumerState<FullPlayerPage> {
             SafeArea(
               child: Builder(
                 builder: (context) {
-                  final isTabletLandscape = ResponsiveLayout.isTabletLandscape(context);
+                  final isTabletLandscape = ResponsiveLayout.isTabletLandscape(
+                    context,
+                  );
                   if (isTabletLandscape) {
                     // Tablet landscape: side-by-side cover + lyrics layout
                     return _buildTabletLandscapeLayout(
@@ -264,7 +266,9 @@ class _FullPlayerPageState extends ConsumerState<FullPlayerPage> {
           currentPage: _landscapeLyricsFullMode ? 1 : 0,
           onBack: () => _beginExit(),
           onTogglePage: () {
-            setState(() => _landscapeLyricsFullMode = !_landscapeLyricsFullMode);
+            setState(
+              () => _landscapeLyricsFullMode = !_landscapeLyricsFullMode,
+            );
           },
         ),
         // Main content
@@ -293,7 +297,9 @@ class _FullPlayerPageState extends ConsumerState<FullPlayerPage> {
           compact: true,
           onBack: () => _beginExit(),
           onTogglePage: () {
-            setState(() => _landscapeLyricsFullMode = !_landscapeLyricsFullMode);
+            setState(
+              () => _landscapeLyricsFullMode = !_landscapeLyricsFullMode,
+            );
           },
         ),
         Expanded(
@@ -318,10 +324,7 @@ class _FullPlayerPageState extends ConsumerState<FullPlayerPage> {
               const SizedBox(height: 16),
               // Cover takes up available space, centered vertically
               Expanded(
-                child: _PlayerCoverPage(
-                  isPlaying: isPlaying,
-                  onTapCover: null,
-                ),
+                child: _PlayerCoverPage(isPlaying: isPlaying, onTapCover: null),
               ),
               const SizedBox(height: 8),
               // Controls pinned to bottom
@@ -334,10 +337,7 @@ class _FullPlayerPageState extends ConsumerState<FullPlayerPage> {
           ),
         ),
         // Right side: lyrics (full height)
-        Expanded(
-          flex: 5,
-          child: _buildLandscapeLyricsPanel(),
-        ),
+        Expanded(flex: 5, child: _buildLandscapeLyricsPanel()),
       ],
     );
   }
@@ -559,8 +559,7 @@ class _PlayerCoverPage extends ConsumerWidget {
     final dominantColor = coverColorAsync.whenOrNull(
       data: (result) => result?.dominantColor,
     );
-    final coverSize =
-        this.coverSize ?? ResponsiveLayout.albumArtSize(context);
+    final coverSize = this.coverSize ?? ResponsiveLayout.albumArtSize(context);
     final radius = ResponsiveLayout.isTablet(context) ? 28.0 : 24.0;
     final borderRadius = math.min(radius, coverSize * 0.12);
 
@@ -583,7 +582,8 @@ class _PlayerCoverPage extends ConsumerWidget {
                           dominantColor != null
                       ? HSLColor.fromColor(dominantColor)
                             .withLightness(
-                              (HSLColor.fromColor(dominantColor).lightness - 0.2)
+                              (HSLColor.fromColor(dominantColor).lightness -
+                                      0.2)
                                   .clamp(0.0, 0.5),
                             )
                             .toColor()
@@ -683,6 +683,11 @@ class _PlayerLyricsPage extends ConsumerWidget {
     final isPlaying = ref.watch(
       playbackControllerProvider.select((s) => s.isPlaying),
     );
+    // 有正在播放的歌曲但歌词控制器还没针对它发起加载时的兜底判断，
+    // 避免首帧闪现「暂无歌词」。
+    final playingSongId = ref.watch(
+      playbackControllerProvider.select((s) => s.currentSong?.id),
+    );
     final showTranslation = ref.watch(lyricShowTranslationProvider);
     final showRoman = ref.watch(lyricShowRomanProvider);
     final enableBlur = ref.watch(lyricEnableBlurProvider);
@@ -718,41 +723,22 @@ class _PlayerLyricsPage extends ConsumerWidget {
       listenable: AmllToggleService(),
       builder: (context, _) {
         final amll = AmllToggleService().enabled;
-        if (lyricState.isLoading && lyricState.lines.isEmpty) {
-          return Center(
-            child: Text(
-              context.tr('加载歌词中...'),
-              style: TextStyle(
-                fontSize: 14,
-                color: Colors.white.withValues(alpha: 0.4),
-                letterSpacing: 2,
-              ),
-            ),
-          );
-        }
-        if (lyricState.error != null && lyricState.lines.isEmpty) {
-          return Center(
-            child: Text(
-              lyricState.error!,
-              style: TextStyle(
-                fontSize: 14,
-                color: Colors.white.withValues(alpha: 0.4),
-                letterSpacing: 2,
-              ),
-            ),
-          );
-        }
-        if (lyricState.lines.isEmpty) {
-          return Center(
-            child: Text(
-              context.tr('暂无歌词'),
-              style: TextStyle(
-                fontSize: 14,
-                color: Colors.white.withValues(alpha: 0.4),
-                letterSpacing: 2,
-              ),
-            ),
-          );
+        // 切歌时 LyricController 会立即清空歌词，这里用浮层显示占位状态。
+        // 渲染层（尤其 AMLL 的平台 WebView）始终保持挂载，避免切歌/加载
+        // 完成后重新 attach 造成整屏闪烁；同时旧歌词不会被继续渲染。
+        final String? placeholder;
+        // 初始状态（currentSongId 为空）或切歌后歌词尚未开始加载时，
+        // 有正在播放的歌曲就应显示「加载中」，而不是误报「暂无歌词」。
+        final lyricNotStarted =
+            playingSongId != null && lyricState.currentSongId == null;
+        if (lyricState.isLoading || lyricNotStarted) {
+          placeholder = context.tr('加载歌词中...');
+        } else if (lyricState.error != null && lyricState.lines.isEmpty) {
+          placeholder = lyricState.error;
+        } else if (lyricState.lines.isEmpty) {
+          placeholder = context.tr('暂无歌词');
+        } else {
+          placeholder = null;
         }
         return Stack(
           children: [
@@ -824,6 +810,17 @@ class _PlayerLyricsPage extends ConsumerWidget {
                 ),
               ),
             ),
+            if (placeholder != null)
+              Center(
+                child: Text(
+                  placeholder,
+                  style: TextStyle(
+                    fontSize: 14,
+                    color: Colors.white.withValues(alpha: 0.4),
+                    letterSpacing: 2,
+                  ),
+                ),
+              ),
           ],
         );
       },
@@ -958,7 +955,11 @@ class _PlayerSongInfo extends ConsumerWidget {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               mainAxisSize: MainAxisSize.min,
-              children: [title, SizedBox(height: compact ? 1 : 4), artist],
+              children: [
+                title,
+                SizedBox(height: compact ? 1 : 4),
+                artist,
+              ],
             ),
           ),
           favoriteButton,

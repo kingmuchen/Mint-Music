@@ -14,6 +14,7 @@ import '../../../shared/widgets/music_cover_image.dart';
 import '../application/playlist_providers.dart';
 import '../../player/application/playback_controller.dart';
 import '../../plugin/application/plugin_providers.dart';
+import '../../plugin/application/v2/v2_plugin_service.dart';
 import '../domain/models/playlist.dart' as local_playlist;
 import '../../discover/domain/models/playlist.dart' as discover_playlist;
 import '../utils/cerumusic_playlist_importer.dart';
@@ -25,6 +26,7 @@ class LibraryPage extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final colors = ref.watch(themeColorsProvider);
     final playlistsAsync = ref.watch(playlistsProvider);
+    final pluginSections = ref.watch(v2PlaylistSectionsProvider);
 
     return Scaffold(
       backgroundColor: colors.background,
@@ -37,9 +39,51 @@ class LibraryPage extends ConsumerWidget {
             const SizedBox(height: AppSpacing.md),
             Expanded(
               child: playlistsAsync.when(
-                data: (playlists) => playlists.isEmpty
-                    ? _buildEmptyState(context, colors)
-                    : _buildPlaylistGrid(context, colors, playlists, ref),
+                data: (playlists) => CustomScrollView(
+                  slivers: [
+                    // 本地歌单在上，插件账号歌单/收藏夹作为补充区块排在下方。
+                    if (playlists.isEmpty)
+                      SliverToBoxAdapter(
+                        child: SizedBox(
+                          height: 200,
+                          child: _buildEmptyState(context, colors),
+                        ),
+                      )
+                    else
+                      SliverPadding(
+                        padding: EdgeInsets.fromLTRB(
+                          ResponsiveLayout.horizontalPadding(context),
+                          0,
+                          ResponsiveLayout.horizontalPadding(context),
+                          pluginSections.isEmpty
+                              ? AppSpacing.miniPlayerHeight + AppSpacing.lg
+                              : AppSpacing.md,
+                        ),
+                        sliver: _buildPlaylistGridSliver(
+                          context,
+                          colors,
+                          playlists,
+                          ref,
+                        ),
+                      ),
+                    if (pluginSections.isNotEmpty)
+                      SliverToBoxAdapter(
+                        child: Padding(
+                          padding: EdgeInsets.fromLTRB(
+                            ResponsiveLayout.horizontalPadding(context),
+                            0,
+                            ResponsiveLayout.horizontalPadding(context),
+                            AppSpacing.miniPlayerHeight + AppSpacing.lg,
+                          ),
+                          child: _buildPluginSections(
+                            context,
+                            colors,
+                            pluginSections,
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
                 loading: () => const Center(child: CircularProgressIndicator()),
                 error: (e, _) => Center(
                   child: Text(context.tr('加载失败'), style: TextStyle(color: colors.textHint)),
@@ -154,6 +198,25 @@ class LibraryPage extends ConsumerWidget {
     );
   }
 
+  /// CeruMusic `contributes.playlistSections`：插件在「我的歌单」页贡献的区块。
+  Widget _buildPluginSections(
+    BuildContext context,
+    ThemeColors colors,
+    List<V2PlaylistSectionEntry> sections,
+  ) {
+    // 外层 SliverPadding 已经加了 horizontalPadding，这里不能再加一层，
+    // 否则插件区块左右各多缩进 16，卡片无法与原生歌单两端对齐。
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        for (final section in sections) ...[
+          PluginPlaylistSection(section: section),
+          const SizedBox(height: AppSpacing.xs),
+        ],
+      ],
+    );
+  }
+
   Widget _buildEmptyState(BuildContext context, ThemeColors colors) {
     return Center(
       child: Column(
@@ -179,7 +242,7 @@ class LibraryPage extends ConsumerWidget {
     );
   }
 
-  Widget _buildPlaylistGrid(
+  Widget _buildPlaylistGridSliver(
     BuildContext context,
     ThemeColors colors,
     List<local_playlist.Playlist> playlists,
@@ -187,29 +250,22 @@ class LibraryPage extends ConsumerWidget {
   ) {
     final isTablet = ResponsiveLayout.isTablet(context);
     final crossAxisCount = ResponsiveLayout.gridCrossAxisCount(context);
+    final spacing = ResponsiveLayout.gridSpacing(context);
 
-    return GridView.builder(
-      // AppShell 将迷你播放器叠放在页面内容之上。为列表底部预留空间，
-      // 使最后一行歌单能够完整滚动到播放器上方。
-      padding: EdgeInsets.fromLTRB(
-        ResponsiveLayout.horizontalPadding(context),
-        0,
-        ResponsiveLayout.horizontalPadding(context),
-        AppSpacing.miniPlayerHeight + AppSpacing.lg,
-      ),
+    return SliverGrid(
       gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
         crossAxisCount: crossAxisCount,
         childAspectRatio: isTablet ? 0.85 : 0.8,
-        crossAxisSpacing: isTablet ? 16 : AppSpacing.md,
-        mainAxisSpacing: isTablet ? 16 : AppSpacing.md,
+        crossAxisSpacing: spacing,
+        mainAxisSpacing: spacing,
       ),
-      itemCount: playlists.length,
-      addAutomaticKeepAlives: false,
-      addRepaintBoundaries: true,
-      itemBuilder: (context, index) {
-        final playlist = playlists[index];
-        return _buildPlaylistCard(context, colors, playlist, index, ref);
-      },
+      delegate: SliverChildBuilderDelegate(
+        (context, index) =>
+            _buildPlaylistCard(context, colors, playlists[index], index, ref),
+        childCount: playlists.length,
+        addAutomaticKeepAlives: false,
+        addRepaintBoundaries: true,
+      ),
     );
   }
 
@@ -543,6 +599,8 @@ class LibraryPage extends ConsumerWidget {
     ThemeColors colors,
     WidgetRef ref,
   ) {
+    final pluginMenus = ref.read(v2PluginServiceProvider).playlistImportMenus;
+    final maxHeight = MediaQuery.of(context).size.height * 0.8;
     showDialog(
       context: context,
       builder: (ctx) => Dialog(
@@ -550,12 +608,15 @@ class LibraryPage extends ConsumerWidget {
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(AppRadius.lg),
         ),
-        child: Padding(
-          padding: const EdgeInsets.all(AppSpacing.lg),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
+        child: ConstrainedBox(
+          constraints: BoxConstraints(maxWidth: 480, maxHeight: maxHeight),
+          child: Padding(
+            padding: const EdgeInsets.all(AppSpacing.lg),
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
               Text(
                 context.tr('选择导入方式'),
                 style: TextStyle(
@@ -586,18 +647,20 @@ class LibraryPage extends ConsumerWidget {
                   _importFromLocalFile(context, colors, ref);
                 },
               ),
-              const SizedBox(height: AppSpacing.sm),
-              _buildImportOption(
-                colors,
-                Icons.language,
-                context.tr('从网络歌单'),
-                context.tr('导入网易云音乐、QQ音乐等平台歌单'),
-                subtitle: context.tr('实验性功能'),
-                onTap: () {
-                  Navigator.pop(ctx);
-                  _showNetworkImportDialog(context, colors, ref);
-                },
-              ),
+              for (final menu in pluginMenus) ...[
+                const SizedBox(height: AppSpacing.sm),
+                _buildImportOption(
+                  colors,
+                  _pluginImportIcon(menu.icon),
+                  menu.title,
+                  menu.description ?? context.tr('由插件提供的导入方式'),
+                  subtitle: menu.pluginName,
+                  onTap: () {
+                    Navigator.pop(ctx);
+                    _openPluginImport(context, colors, ref, menu);
+                  },
+                ),
+              ],
               const SizedBox(height: AppSpacing.lg),
               Align(
                 alignment: Alignment.centerRight,
@@ -606,11 +669,50 @@ class LibraryPage extends ConsumerWidget {
                   child: Text(context.tr('取消'), style: TextStyle(color: colors.textHint)),
                 ),
               ),
-            ],
+                ],
+              ),
+            ),
           ),
         ),
       ),
     );
+  }
+
+  IconData _pluginImportIcon(Map<String, dynamic>? icon) {
+    final name = icon?['name']?.toString();
+    switch (name) {
+      case 'file_download':
+      case 'import':
+        return Icons.file_download;
+      case 'folder_open':
+        return Icons.folder_open;
+      case 'cloud':
+        return Icons.cloud_download;
+      default:
+        return Icons.extension;
+    }
+  }
+
+  Future<void> _openPluginImport(
+    BuildContext context,
+    ThemeColors colors,
+    WidgetRef ref,
+    V2PlaylistImportMenu menu,
+  ) async {
+    final messenger = ScaffoldMessenger.of(context);
+    try {
+      await ref
+          .read(v2PluginServiceProvider)
+          .invokePlaylistImportMenu(menu.pluginId, menu.id);
+    } catch (e) {
+      if (!context.mounted) return;
+      messenger.showSnackBar(
+        SnackBar(
+          content: Text(e.toString().replaceFirst('StateError: ', '')),
+          backgroundColor: colors.error,
+        ),
+      );
+    }
   }
 
   Widget _buildImportOption(
@@ -647,31 +749,42 @@ class LibraryPage extends ConsumerWidget {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Row(
+                    crossAxisAlignment: CrossAxisAlignment.center,
                     children: [
-                      Text(
-                        title,
-                        style: TextStyle(
-                          fontSize: 14,
-                          fontWeight: FontWeight.w500,
-                          color: colors.textPrimary,
+                      Flexible(
+                        child: Text(
+                          title,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 14,
+                            fontWeight: FontWeight.w500,
+                            color: colors.textPrimary,
+                          ),
                         ),
                       ),
                       if (subtitle != null) ...[
                         const SizedBox(width: AppSpacing.xs),
-                        Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 6,
-                            vertical: 2,
-                          ),
-                          decoration: BoxDecoration(
-                            color: colors.warning.withValues(alpha: 0.15),
-                            borderRadius: BorderRadius.circular(AppRadius.xs),
-                          ),
-                          child: Text(
-                            subtitle,
-                            style: TextStyle(
-                              fontSize: 10,
-                              color: colors.warning,
+                        Flexible(
+                          fit: FlexFit.loose,
+                          child: Container(
+                            constraints: const BoxConstraints(maxWidth: 110),
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 6,
+                              vertical: 2,
+                            ),
+                            decoration: BoxDecoration(
+                              color: colors.warning.withValues(alpha: 0.15),
+                              borderRadius: BorderRadius.circular(AppRadius.xs),
+                            ),
+                            child: Text(
+                              subtitle,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 10,
+                                color: colors.warning,
+                              ),
                             ),
                           ),
                         ),
@@ -681,6 +794,8 @@ class LibraryPage extends ConsumerWidget {
                   const SizedBox(height: 2),
                   Text(
                     description,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
                     style: TextStyle(fontSize: 12, color: colors.textHint),
                   ),
                 ],
@@ -952,493 +1067,7 @@ class LibraryPage extends ConsumerWidget {
     }
   }
 
-  void _showNetworkImportDialog(
-    BuildContext context,
-    ThemeColors colors,
-    WidgetRef ref,
-  ) {
-    String selectedPlatform = 'wy';
-    final urlController = TextEditingController();
 
-    showDialog(
-      context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setState) {
-          String placeholderText;
-          switch (selectedPlatform) {
-            case 'wy':
-              placeholderText =
-                  context.tr('支持链接或ID：https://music.163.com/playlist?id=123456789 或 123456789');
-              break;
-            case 'tx':
-              placeholderText =
-                  context.tr('支持链接或ID：https://y.qq.com/n/ryqq/playlist/123456789 或 123456789');
-              break;
-            case 'kw':
-              placeholderText =
-                  context.tr('支持链接或ID：http://www.kuwo.cn/playlist_detail/123456789 或 123456789');
-              break;
-            case 'kg':
-              placeholderText =
-                  context.tr('支持链接或酷狗码：https://www.kugou.com/yy/special/single/123456789、m.kugou.com/songlist/gcid_xxx 或 酷狗码 123456789');
-              break;
-            case 'mg':
-              placeholderText =
-                  context.tr('支持链接或ID：https://music.migu.cn/v3/music/playlist/123456789 或 123456789');
-              break;
-            default:
-              placeholderText = context.tr('请输入歌单链接或ID');
-          }
-
-          return Dialog(
-            backgroundColor: colors.surface,
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(AppRadius.lg),
-            ),
-            child: Padding(
-              padding: const EdgeInsets.all(AppSpacing.lg),
-              child: SingleChildScrollView(
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      context.tr('导入网络歌单'),
-                      style: TextStyle(
-                        fontSize: 18,
-                        fontWeight: FontWeight.w600,
-                        color: colors.textPrimary,
-                      ),
-                    ),
-                    const SizedBox(height: AppSpacing.lg),
-                    Text(
-                      context.tr('选择导入平台'),
-                      style: TextStyle(
-                        fontSize: 13,
-                        color: colors.textSecondary,
-                      ),
-                    ),
-                    const SizedBox(height: AppSpacing.sm),
-                    Wrap(
-                      spacing: AppSpacing.sm,
-                      runSpacing: AppSpacing.sm,
-                      children: [
-                        _buildPlatformChip(
-                          colors,
-                          context.tr('网易云音乐'),
-                          'wy',
-                          selectedPlatform,
-                          () {
-                            setState(() => selectedPlatform = 'wy');
-                          },
-                        ),
-                        _buildPlatformChip(
-                          colors,
-                          context.tr('QQ音乐'),
-                          'tx',
-                          selectedPlatform,
-                          () {
-                            setState(() => selectedPlatform = 'tx');
-                          },
-                        ),
-                        _buildPlatformChip(
-                          colors,
-                          context.tr('酷我音乐'),
-                          'kw',
-                          selectedPlatform,
-                          () {
-                            setState(() => selectedPlatform = 'kw');
-                          },
-                        ),
-                        _buildPlatformChip(
-                          colors,
-                          context.tr('酷狗音乐'),
-                          'kg',
-                          selectedPlatform,
-                          () {
-                            setState(() => selectedPlatform = 'kg');
-                          },
-                        ),
-                        _buildPlatformChip(
-                          colors,
-                          context.tr('咪咕音乐'),
-                          'mg',
-                          selectedPlatform,
-                          () {
-                            setState(() => selectedPlatform = 'mg');
-                          },
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: AppSpacing.lg),
-                    Text(
-                      selectedPlatform == 'kg'
-                          ? context.tr('请输入酷狗音乐歌单链接、手机版链接或酷狗码，系统将自动识别格式并导入歌单中的所有歌曲到本地歌单。')
-                          : context.tr('请输入${_getPlatformName(selectedPlatform)}歌单链接或歌单ID，系统将自动识别格式并导入歌单中的所有歌曲到本地歌单。'),
-                      style: TextStyle(fontSize: 12, color: colors.textHint),
-                    ),
-                    const SizedBox(height: AppSpacing.sm),
-                    TextField(
-                      controller: urlController,
-                      autofocus: true,
-                      decoration: InputDecoration(
-                        hintText: placeholderText,
-                        hintStyle: TextStyle(
-                          color: colors.textHint,
-                          fontSize: 12,
-                        ),
-                        border: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(AppRadius.md),
-                          borderSide: BorderSide(color: colors.divider),
-                        ),
-                        enabledBorder: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(AppRadius.md),
-                          borderSide: BorderSide(color: colors.divider),
-                        ),
-                        focusedBorder: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(AppRadius.md),
-                          borderSide: BorderSide(color: colors.primary),
-                        ),
-                      ),
-                      style: TextStyle(color: colors.textPrimary, fontSize: 13),
-                    ),
-                    const SizedBox(height: AppSpacing.lg),
-                    Row(
-                      mainAxisAlignment: MainAxisAlignment.end,
-                      children: [
-                        GestureDetector(
-                          onTap: () => Navigator.pop(ctx),
-                          child: Padding(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 12,
-                              vertical: 8,
-                            ),
-                            child: Text(
-                              context.tr('取消'),
-                              style: TextStyle(
-                                color: colors.textSecondary,
-                                fontSize: 14,
-                              ),
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: AppSpacing.sm),
-                        TextButton(
-                          onPressed: () async {
-                            final url = urlController.text.trim();
-                            if (url.isEmpty) {
-                              ScaffoldMessenger.of(context).showSnackBar(
-                                SnackBar(
-                                  content: Text(
-                                    context.tr('请输入有效的歌单链接'),
-                                    style: TextStyle(
-                                      color: colors.textOnPrimary,
-                                    ),
-                                  ),
-                                  backgroundColor: colors.error,
-                                ),
-                              );
-                              return;
-                            }
-                            // 先关闭对话框，然后执行导入
-                            if (context.mounted) {
-                              Navigator.of(ctx).pop();
-                              // 等待一帧确保对话框完全关闭
-                              await Future.delayed(
-                                const Duration(milliseconds: 50),
-                              );
-                              if (context.mounted) {
-                                await _handleNetworkImport(
-                                  context,
-                                  colors,
-                                  ref,
-                                  selectedPlatform,
-                                  url,
-                                );
-                              }
-                            }
-                          },
-                          child: Text(
-                            context.tr('开始导入'),
-                            style: TextStyle(color: colors.primary),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          );
-        },
-      ),
-    );
-  }
-
-  Widget _buildPlatformChip(
-    ThemeColors colors,
-    String label,
-    String value,
-    String selected,
-    VoidCallback onTap,
-  ) {
-    final isSelected = value == selected;
-    return GestureDetector(
-      onTap: onTap,
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-        decoration: BoxDecoration(
-          color: isSelected ? colors.primary : colors.surfaceVariant,
-          borderRadius: BorderRadius.circular(AppRadius.full),
-          border: Border.all(
-            color: isSelected ? colors.primary : colors.divider,
-          ),
-        ),
-        child: Text(
-          label,
-          style: TextStyle(
-            fontSize: 12,
-            fontWeight: FontWeight.w500,
-            color: isSelected ? colors.textOnPrimary : colors.textSecondary,
-          ),
-        ),
-      ),
-    );
-  }
-
-  String _getPlatformName(String platform) {
-    switch (platform) {
-      case 'wy':
-        return '网易云音乐';
-      case 'tx':
-        return 'QQ音乐';
-      case 'kw':
-        return '酷我音乐';
-      case 'kg':
-        return '酷狗音乐';
-      case 'mg':
-        return '咪咕音乐';
-      default:
-        return '音乐平台';
-    }
-  }
-
-  Future<void> _handleNetworkImport(
-    BuildContext context,
-    ThemeColors colors,
-    WidgetRef ref,
-    String platform,
-    String input,
-  ) async {
-    final playlistId = _parsePlaylistId(platform, input);
-    if (playlistId == null) {
-      if (context.mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(
-              context.tr('无法识别的${_getPlatformName(platform)}歌单链接'),
-              style: TextStyle(color: colors.textOnPrimary),
-            ),
-            backgroundColor: colors.error,
-          ),
-        );
-      }
-      return;
-    }
-
-    if (!context.mounted) return;
-
-    discover_playlist.Playlist? discoverPlaylist;
-    String? errorMessage;
-
-    try {
-      final manager = ref.read(musicSourceManagerProvider);
-      discoverPlaylist = await manager.getPlaylistDetail(
-        '${platform}_$playlistId',
-        sourceId: platform,
-      );
-    } catch (e) {
-      errorMessage = e.toString();
-      print('[导入歌单] 错误: $e');
-    }
-
-    if (!context.mounted) return;
-
-    if (errorMessage != null) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            context.tr('导入失败：$errorMessage'),
-            style: TextStyle(color: colors.textOnPrimary),
-          ),
-          backgroundColor: colors.error,
-        ),
-      );
-      return;
-    }
-
-    if (discoverPlaylist == null) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            context.tr('获取歌单失败，请检查链接是否正确'),
-            style: TextStyle(color: colors.textOnPrimary),
-          ),
-          backgroundColor: colors.error,
-        ),
-      );
-      return;
-    }
-
-    final songs = discoverPlaylist.songs;
-    if (songs.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            context.tr('歌单中没有歌曲'),
-            style: TextStyle(color: colors.textOnPrimary),
-          ),
-          backgroundColor: colors.warning,
-        ),
-      );
-      return;
-    }
-
-    final platformName = _getPlatformName(platform);
-    final localPlaylist = local_playlist.Playlist(
-      id: DateTime.now().millisecondsSinceEpoch.toString(),
-      name: '${discoverPlaylist.title} (导入)',
-      description: discoverPlaylist.description.isNotEmpty
-          ? discoverPlaylist.description
-          : '从$platformName导入 - 原歌单：${discoverPlaylist.title}',
-      coverImgUrl: discoverPlaylist.coverUrl ?? '',
-      source: platform,
-      createTime: DateTime.now(),
-      updateTime: DateTime.now(),
-      songs: songs,
-      meta: {'discoverId': '${platform}_$playlistId', 'importSource': platform},
-    );
-
-    await ref
-        .read(playlistsProvider.notifier)
-        .createPlaylistFromModel(localPlaylist);
-
-    if (context.mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            context.tr('从$platformName导入完成！成功导入 ${songs.length} 首歌曲'),
-            style: TextStyle(color: colors.textOnPrimary),
-          ),
-          backgroundColor: colors.primary,
-        ),
-      );
-    }
-  }
-
-  String? _parsePlaylistId(String platform, String input) {
-    final trimmed = input.trim();
-    if (trimmed.isEmpty) return null;
-
-    switch (platform) {
-      case 'wy':
-        final wyMatch = RegExp(
-          r'(?:music\.163\.com\/.*[?&]id=|playlist\?id=|playlist\/|id=)(\d+)',
-          caseSensitive: false,
-        ).firstMatch(trimmed);
-        if (wyMatch != null) return wyMatch.group(1);
-        if (RegExp(r'^\d+$').hasMatch(trimmed)) return trimmed;
-        return null;
-
-      case 'tx':
-        final txRegexes = [
-          RegExp(
-            r'(?:y\.qq\.com\/n\/ryqq\/playlist\/|music\.qq\.com\/.*[?&]id=|playlist[?&]id=)(\d+)',
-            caseSensitive: false,
-          ),
-          RegExp(
-            r'(?:i\.y\.qq\.com\/n2\/m\/share\/details\/taoge\.html.*[?&]id=)(\d+)',
-            caseSensitive: false,
-          ),
-          RegExp(
-            r'(?:i\.y\.qq\.com\/v8\/playsquare\/playlist\.html.*[?&]id=)(\d+)',
-            caseSensitive: false,
-          ),
-          RegExp(r'(?:y\.qq\.com.*[?&]disstid=)(\d+)', caseSensitive: false),
-          RegExp(r'[?&]id=(\d+)', caseSensitive: false),
-          RegExp(r'[?&]disstid=(\d+)', caseSensitive: false),
-          RegExp(r'playlist\/(\d+)', caseSensitive: false),
-        ];
-        for (final regex in txRegexes) {
-          final match = regex.firstMatch(trimmed);
-          if (match != null) return match.group(1);
-        }
-        if (RegExp(r'^\d+$').hasMatch(trimmed)) return trimmed;
-        return null;
-
-      case 'kw':
-        final kwRegexes = [
-          RegExp(
-            r'(?:kuwo\.cn\/playlist_detail\/|kuwo\.cn\/.*[?&]pid=)(\d+)',
-            caseSensitive: false,
-          ),
-          RegExp(
-            r'(?:m\.kuwo\.cn\/h5app\/playlist\/|kuwo\.cn\/.*[?&]id=)(\d+)',
-            caseSensitive: false,
-          ),
-          RegExp(
-            r'm\.kuwo\.cn\/newh5app\/playlist_detail\/(\d+)',
-            caseSensitive: false,
-          ),
-          RegExp(r'[?&](?:pid|id)=(\d+)', caseSensitive: false),
-        ];
-        for (final regex in kwRegexes) {
-          final match = regex.firstMatch(trimmed);
-          if (match != null) return match.group(1);
-        }
-        if (RegExp(r'^\d+$').hasMatch(trimmed)) return trimmed;
-        return null;
-
-      case 'kg':
-        final kgRegexes = [
-          RegExp(
-            r'kugou\.com\/yy\/special\/single\/(\d+)',
-            caseSensitive: false,
-          ),
-          RegExp(
-            r'm\.kugou\.com\/songlist\/gcid_([a-zA-Z0-9]+)',
-            caseSensitive: false,
-          ),
-          RegExp(r'[?&](?:specialid|id)=(\d+)', caseSensitive: false),
-        ];
-        for (final regex in kgRegexes) {
-          final match = regex.firstMatch(trimmed);
-          if (match != null) return match.group(1);
-        }
-        if (RegExp(r'^\d+$').hasMatch(trimmed)) return trimmed;
-        return null;
-
-      case 'mg':
-        final mgRegexes = [
-          RegExp(
-            r'(?:music\.migu\.cn\/v3\/music\/playlist\/)(\d+)',
-            caseSensitive: false,
-          ),
-          RegExp(r'(?:music\.migu\.cn\/.*[?&]id=)(\d+)', caseSensitive: false),
-          RegExp(r'[?&]id=(\d+)', caseSensitive: false),
-        ];
-        for (final regex in mgRegexes) {
-          final match = regex.firstMatch(trimmed);
-          if (match != null) return match.group(1);
-        }
-        if (RegExp(r'^\d+$').hasMatch(trimmed)) return trimmed;
-        return null;
-
-      default:
-        if (RegExp(r'^\d+$').hasMatch(trimmed)) return trimmed;
-        return null;
-    }
-  }
 }
 
 class _PlaylistAction extends StatelessWidget {
@@ -1456,7 +1085,7 @@ class _PlaylistAction extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return GestureDetector(
+    return     GestureDetector(
       onTap: onTap,
       child: Row(
         mainAxisSize: MainAxisSize.min,
@@ -1464,6 +1093,358 @@ class _PlaylistAction extends StatelessWidget {
           Icon(icon, size: 12, color: color),
           const SizedBox(width: 2),
           Text(label, style: TextStyle(fontSize: 11, color: color)),
+        ],
+      ),
+    );
+  }
+}
+
+/// 插件通过 `contributes.playlistSections` 挂载在「我的歌单」的个人内容区块。
+/// 数据来自 native surface 的 render action（NativeView），与 CeruMusic 的
+/// `PluginNativeSurface` 行为一致：未登录时展示插件返回的登录按钮。
+class PluginPlaylistSection extends ConsumerStatefulWidget {
+  final V2PlaylistSectionEntry section;
+
+  const PluginPlaylistSection({super.key, required this.section});
+
+  @override
+  ConsumerState<PluginPlaylistSection> createState() =>
+      _PluginPlaylistSectionState();
+}
+
+class _PluginPlaylistSectionState extends ConsumerState<PluginPlaylistSection> {
+  StreamSubscription<Map<String, dynamic>>? _sub;
+  bool _collapsed = false;
+
+  @override
+  void initState() {
+    super.initState();
+    // 插件保存/删除 Cookie、更新 surface state 后刷新区块（扫码登录即时生效）。
+    _sub = ref.read(v2PluginServiceProvider).uiEventStream.listen((event) {
+      if (event['type'] != 'plugin.changed') return;
+      if (event['pluginId'] != widget.section.pluginId) return;
+      if (!mounted) return;
+      ref.invalidate(v2PlaylistSectionViewProvider(widget.section.key));
+    });
+  }
+
+  @override
+  void dispose() {
+    _sub?.cancel();
+    super.dispose();
+  }
+
+  Future<void> _runAction(Map<String, dynamic> action) async {
+    final actionId = action['action']?.toString() ?? '';
+    if (actionId.isEmpty) return;
+    final input = action['input'] is Map
+        ? Map<String, dynamic>.from(action['input'])
+        : <String, dynamic>{};
+    try {
+      await ref.read(v2PluginServiceProvider).invokeSurfaceAction(
+            widget.section.pluginId,
+            actionId,
+            input,
+          );
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('${action['label'] ?? '操作'}失败: $e')),
+        );
+      }
+    }
+    if (mounted) {
+      ref.invalidate(v2PlaylistSectionViewProvider(widget.section.key));
+    }
+  }
+
+  Future<void> _openAccountPanel() async {
+    try {
+      await ref
+          .read(v2PluginServiceProvider)
+          .openSettingsSurface(widget.section.pluginId);
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('打开插件账号面板失败: $e')),
+        );
+      }
+    }
+    if (mounted) {
+      ref.invalidate(v2PlaylistSectionViewProvider(widget.section.key));
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = ref.watch(themeColorsProvider);
+    final viewAsync = ref.watch(v2PlaylistSectionViewProvider(widget.section.key));
+
+    return Container(
+      decoration: BoxDecoration(
+        color: colors.surface,
+        borderRadius: BorderRadius.circular(AppRadius.lg),
+      ),
+      // 水平方向不加 padding：卡片列表要直接使用外层 SliverPadding 的
+      // 内容宽度，才能与原生歌单 Grid 的左右两端对齐。
+      padding: const EdgeInsets.symmetric(vertical: AppSpacing.xs),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: () => setState(() => _collapsed = !_collapsed),
+            child: Row(
+              children: [
+                Icon(Icons.cloud_queue, size: 14, color: colors.primary),
+                const SizedBox(width: AppSpacing.xs),
+                Expanded(
+                  child: Text(
+                    widget.section.title,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w600,
+                      color: colors.textPrimary,
+                    ),
+                  ),
+                ),
+                Text(
+                  widget.section.pluginName,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(fontSize: 10, color: colors.textHint),
+                ),
+                Icon(
+                  _collapsed ? Icons.expand_more : Icons.expand_less,
+                  size: 16,
+                  color: colors.textHint,
+                ),
+              ],
+            ),
+          ),
+          if (!_collapsed) ...[
+            const SizedBox(height: 2),
+            viewAsync.when(
+              data: (view) => _buildView(context, colors, view),
+              loading: () => const Padding(
+                padding: EdgeInsets.symmetric(vertical: AppSpacing.xs),
+                child: Center(child: CircularProgressIndicator(strokeWidth: 2)),
+              ),
+              error: (error, _) => _buildError(context, colors, error),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildView(
+    BuildContext context,
+    ThemeColors colors,
+    Map<String, dynamic> view,
+  ) {
+    // 与 _buildPlaylistGridSliver 使用同一套列宽计算，保证两端对齐。
+    final cardWidth = ResponsiveLayout.gridItemWidth(context);
+    final description = view['description']?.toString() ?? '';
+    final actions = (view['actions'] as List?)
+            ?.whereType<Map>()
+            .map((e) => Map<String, dynamic>.from(e))
+            .where((e) => (e['action']?.toString() ?? '').isNotEmpty)
+            .toList() ??
+        const <Map<String, dynamic>>[];
+    final items = ((view['sections'] as List?) ?? const [])
+        .whereType<Map>()
+        .expand((section) {
+      final list = section['items'];
+      return list is List
+          ? list.whereType<Map>().map((e) => Map<String, dynamic>.from(e))
+          : <Map<String, dynamic>>[];
+    })
+        .where((item) {
+      final ref = item['ref'];
+      return ref is Map && ref['kind']?.toString() == 'playlist';
+    })
+        .toList();
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        if (description.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.only(bottom: AppSpacing.xs),
+            child: Text(
+              description,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(fontSize: 11, color: colors.textSecondary),
+            ),
+          ),
+        if (actions.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.only(bottom: AppSpacing.xs),
+            child: Wrap(
+              spacing: AppSpacing.sm,
+              children: actions.map((action) {
+                final label = action['label']?.toString() ?? '操作';
+                return InkWell(
+                  onTap: () => _runAction(action),
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: AppSpacing.sm,
+                      vertical: 3,
+                    ),
+                    decoration: BoxDecoration(
+                      border: Border.all(color: colors.primary),
+                      borderRadius: BorderRadius.circular(AppRadius.full),
+                    ),
+                    child: Text(
+                      label,
+                      style: TextStyle(fontSize: 11, color: colors.primary),
+                    ),
+                  ),
+                );
+              }).toList(),
+            ),
+          ),
+        if (items.isEmpty)
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: AppSpacing.xs),
+            child: Text(
+              '暂无内容',
+              style: TextStyle(fontSize: 11, color: colors.textHint),
+            ),
+          )
+        else
+          // 用与原生歌单相同的列宽/间距排布，卡片左右两端对齐；
+          // 同时去掉原先固定 96px 高度（恰好等于卡片内容高度，字体缩放
+          // 或图片加载后就会 BOTTOM OVERFLOWED BY 2.0 PIXELS）。
+          Wrap(
+            spacing: ResponsiveLayout.gridSpacing(context),
+            runSpacing: ResponsiveLayout.gridSpacing(context),
+            children: items
+                .map(
+                  (item) => SizedBox(
+                    width: cardWidth,
+                    child: _buildItemCard(context, colors, item, cardWidth),
+                  ),
+                )
+                .toList(),
+          ),
+      ],
+    );
+  }
+
+  Widget _buildItemCard(
+    BuildContext context,
+    ThemeColors colors,
+    Map<String, dynamic> item,
+    double width,
+  ) {
+    final refMap = item['ref'] is Map
+        ? Map<String, dynamic>.from(item['ref'] as Map)
+        : <String, dynamic>{};
+    final info = item['playlist'] is Map
+        ? Map<String, dynamic>.from(item['playlist'] as Map)
+        : <String, dynamic>{};
+    final meta = item['metadata'] is Map
+        ? Map<String, dynamic>.from(item['metadata'] as Map)
+        : <String, dynamic>{};
+    final providerId = refMap['providerId']?.toString() ?? '';
+    final rawId = refMap['id']?.toString() ?? '';
+    final routeId = rawId.isEmpty
+        ? ''
+        : (providerId.isEmpty ? rawId : '${providerId}_$rawId');
+    final title = item['title']?.toString() ??
+        item['name']?.toString() ??
+        info['name']?.toString() ??
+        '未命名歌单';
+    final cover = info['artworkUrl']?.toString() ??
+        info['coverImgUrl']?.toString() ??
+        meta['artworkUrl']?.toString();
+    final subtitle = item['subtitle']?.toString() ??
+        info['author']?.toString() ??
+        info['description']?.toString() ??
+        '';
+    final count = (info['trackCount'] as num?)?.toInt() ?? 0;
+
+    return GestureDetector(
+      onTap: routeId.isEmpty
+          ? null
+          : () => context.push(
+                '/playlist/${Uri.encodeComponent(routeId)}',
+                extra: <String, dynamic>{'pluginId': widget.section.pluginId},
+              ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          ClipRRect(
+            borderRadius: BorderRadius.circular(AppRadius.sm),
+            child: SizedBox(
+              width: width,
+              // 与原生卡片封面比例接近（utter cover 约占总高的 60%）。
+              height: width * 0.75,
+              child: MusicCoverImage(
+                url: cover,
+                width: width,
+                height: width * 0.75,
+                fit: BoxFit.cover,
+                placeholder: Container(
+                  color: colors.surfaceVariant,
+                  child: Icon(Icons.music_note, size: width * 0.25, color: colors.textHint),
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(height: AppSpacing.xs),
+          Text(
+            title,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              fontSize: 13,
+              height: 1.2,
+              color: colors.textPrimary,
+            ),
+          ),
+          Text(
+            subtitle.isNotEmpty ? subtitle : (count > 0 ? '$count 首歌曲' : ''),
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              fontSize: 11,
+              height: 1.2,
+              color: colors.textHint,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildError(BuildContext context, ThemeColors colors, Object error) {
+    final message = error.toString().replaceFirst('Exception: ', '');
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: AppSpacing.xs),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            message.length > 80 ? message.substring(0, 80) : message,
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(fontSize: 11, color: colors.textHint),
+          ),
+          const SizedBox(height: AppSpacing.xs),
+          InkWell(
+            onTap: _openAccountPanel,
+            child: Text(
+              '打开插件账号面板',
+              style: TextStyle(fontSize: 12, color: colors.primary),
+            ),
+          ),
         ],
       ),
     );

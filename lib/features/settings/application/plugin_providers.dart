@@ -4,7 +4,15 @@ import '../domain/models/plugin_info.dart';
 import '../../plugin/application/plugin_providers.dart';
 
 export '../../plugin/application/plugin_providers.dart'
-    show musicSourceManagerProvider, pluginServiceProvider, pluginInitializedProvider;
+    show
+        musicSourceManagerProvider,
+        pluginSupportedSourcesProvider,
+        pluginServiceProvider,
+        pluginInitializedProvider,
+        v2PluginServiceProvider,
+        v2PluginInitializedProvider,
+        v2RoutingRevisionProvider,
+        v3PluginServiceProvider;
 
 final pluginRepositoryProvider = Provider<PluginRepository>((ref) {
   return PluginRepository();
@@ -28,7 +36,12 @@ class PluginsNotifier extends AsyncNotifier<List<PluginInfo>> {
   @override
   Future<List<PluginInfo>> build() async {
     final repo = ref.read(pluginRepositoryProvider);
-    return repo.loadPlugins();
+    final v1 = await repo.loadPlugins();
+    // v2/v3 插件各自使用独立存储键，必须合并进列表，
+    // 否则安装成功后插件管理页仍然显示「暂无插件」。
+    final v2 = await ref.read(v2PluginServiceProvider).loadPlugins();
+    final v3 = await ref.read(v3PluginServiceProvider).loadPlugins();
+    return [...v1, ...v2, ...v3];
   }
 
   Future<PluginInfo> selectAndAddPlugin(String type) async {
@@ -89,9 +102,11 @@ class PluginsNotifier extends AsyncNotifier<List<PluginInfo>> {
   }
 
   /// Check all installed plugins for updates.
-  Future<void> checkForUpdates() async {
+  ///
+  /// 设置页传入合并后的 v1/v2/v3 插件列表；启动时沿用仓库内的 v1 列表。
+  Future<void> checkForUpdates([List<PluginInfo>? plugins]) async {
     final repo = ref.read(pluginRepositoryProvider);
-    final results = await repo.checkAllPluginUpdates();
+    final results = await repo.checkAllPluginUpdates(plugins);
     ref.read(pluginUpdateResultsProvider.notifier).state = results;
   }
 }

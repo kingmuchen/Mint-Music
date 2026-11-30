@@ -105,6 +105,14 @@ packages:
       url: "https://pub.flutter-io.cn"
     source: hosted
     version: "2.5.4"
+  build_cli_annotations:
+    dependency: transitive
+    description:
+      name: build_cli_annotations
+      sha256: e563c2e01de8974566a1998410d3f6f03521788160a02503b0b1f1a46c7b3d95
+      url: "https://pub.flutter-io.cn"
+    source: hosted
+    version: "2.1.1"
   build_config:
     dependency: transitive
     description:
@@ -457,10 +465,9 @@ packages:
   flutter_js:
     dependency: "direct main"
     description:
-      name: flutter_js
-      sha256: "046428059ac7bef71e305dc35fc24be933b684684a43e83eab7ebd0dc407ad85"
-      url: "https://pub.flutter-io.cn"
-    source: hosted
+      path: "third_party/flutter_js"
+      relative: true
+    source: path
     version: "0.8.7"
   flutter_lints:
     dependency: "direct dev"
@@ -486,6 +493,14 @@ packages:
       url: "https://pub.flutter-io.cn"
     source: hosted
     version: "2.6.1"
+  flutter_rust_bridge:
+    dependency: transitive
+    description:
+      name: flutter_rust_bridge
+      sha256: "02720226035257ad0b571c1256f43df3e1556a499f6bcb004849a0faaa0e87f0"
+      url: "https://pub.flutter-io.cn"
+    source: hosted
+    version: "1.82.6"
   flutter_test:
     dependency: "direct dev"
     description: flutter
@@ -1008,6 +1023,14 @@ packages:
       url: "https://pub.flutter-io.cn"
     source: hosted
     version: "1.5.0"
+  puppeteer:
+    dependency: transitive
+    description:
+      name: puppeteer
+      sha256: d13b736a47af30a5ace7153678af3f3c1849d32cf47b2b47413ffa7e11906e3f
+      url: "https://pub.flutter-io.cn"
+    source: hosted
+    version: "3.28.0"
   qr:
     dependency: transitive
     description:
@@ -1208,6 +1231,14 @@ packages:
       url: "https://pub.flutter-io.cn"
     source: hosted
     version: "1.4.2"
+  shelf_static:
+    dependency: transitive
+    description:
+      name: shelf_static
+      sha256: "480504af9e5323899c5be26a4f6c2fc4437d50954d39842f0290f4ae733d57b4"
+      url: "https://pub.flutter-io.cn"
+    source: hosted
+    version: "1.2.0"
   shelf_web_socket:
     dependency: transitive
     description:
@@ -1365,6 +1396,14 @@ packages:
       url: "https://pub.flutter-io.cn"
     source: hosted
     version: "1.0.2"
+  tuple:
+    dependency: transitive
+    description:
+      name: tuple
+      sha256: a97ce2013f240b2f3807bcbaf218765b6f301c3eff91092bcfa23a039e7dd151
+      url: "https://pub.flutter-io.cn"
+    source: hosted
+    version: "2.0.2"
   typed_data:
     dependency: transitive
     description:
@@ -1461,6 +1500,30 @@ packages:
       url: "https://pub.flutter-io.cn"
     source: hosted
     version: "15.2.0"
+  wasm_interop:
+    dependency: transitive
+    description:
+      name: wasm_interop
+      sha256: b1b378f07a4cf0103c25faf34d9a64d2c3312135b9efb47e0ec116ec3b14e48f
+      url: "https://pub.flutter-io.cn"
+    source: hosted
+    version: "2.0.1"
+  wasm_run:
+    dependency: "direct main"
+    description:
+      name: wasm_run
+      sha256: "9cb3f7b6905f2c7a962afe9beb68a9e8f7859566f2f885afbae7b72cfc1586eb"
+      url: "https://pub.flutter-io.cn"
+    source: hosted
+    version: "0.1.0+2"
+  wasm_run_flutter:
+    dependency: "direct main"
+    description:
+      name: wasm_run_flutter
+      sha256: "9807fd559676614350d5480846de29aa687a1f48b6a1b438cf120e01cffd84a0"
+      url: "https://pub.flutter-io.cn"
+    source: hosted
+    version: "0.1.0"
   watcher:
     dependency: transitive
     description:

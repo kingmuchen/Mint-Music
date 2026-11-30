@@ -6,12 +6,22 @@ import 'package:file_picker/file_picker.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../platform/js_engine_service.dart';
+import '../application/v2/v2_plugin_service.dart';
+import '../application/v3/v3_plugin_service.dart';
 import '../data/plugin_host.dart';
 import '../data/lx_plugin_converter.dart';
+import '../data/v2/plugin_artifact_reader.dart';
+import '../data/v3/v3_artifact_reader.dart';
 import '../../settings/domain/models/plugin_info.dart';
 
 class PluginService {
   static const String _prefsKey = 'installed_plugins';
+
+  /// v2/v3 插件系统编排服务。v1/v2/v3 由同一个 [PluginService] 统一对外暴露，
+  /// 但各自持有独立的引擎与存储，避免互相污染。
+  final V2PluginService v2 = V2PluginService();
+  final V3PluginService v3 = V3PluginService();
+
   final Map<String, PluginHost> _loadedPlugins = {};
   final Map<String, JsEngineService> _engines = {};
 
@@ -47,6 +57,27 @@ class PluginService {
   /// Clear all buffered update notices.
   void clearAllBufferedUpdateNotices() {
     _bufferedUpdateNotices.clear();
+  }
+
+  PluginService() {
+    // CeruMusic 的 NoticeCenter 对 v1/v2/v3 插件统一可用，这里把 v2/v3
+    // 引擎的通知并入同一条更新流，交给插件管理页统一展示。
+    v2.onUpdateNotice = _emitUpdateNotice;
+    v3.onUpdateNotice = _emitUpdateNotice;
+  }
+
+  void _emitUpdateNotice(
+    Map<String, dynamic> notice,
+    PluginInfo plugin,
+  ) {
+    final enriched = {
+      ...notice,
+      'pluginName': plugin.name,
+      'pluginVersion': plugin.version,
+      'pluginId': plugin.manifestId ?? plugin.id,
+    };
+    _updateNoticeController.add(enriched);
+    _bufferedUpdateNotices.add(enriched);
   }
 
   Future<List<PluginInfo>> loadPlugins() async {
@@ -94,6 +125,29 @@ class PluginService {
     final fileName = file.uri.pathSegments.last;
     String pluginCode = await file.readAsString();
     String? originalPluginCode;
+
+    // 按 manifestVersion 分流：v3 与 v2 使用同一容器但清单字段不同，
+    // 必须先嗅探再交给对应运行时，否则 v3 会被 v2 校验拒绝。
+    if (V3ArtifactReader.sniffManifestVersion(pluginCode) == 3 ||
+        V3ArtifactReader.tryRead(pluginCode) != null) {
+      if (type == 'lx') {
+        throw Exception(
+          '洛雪音源不能作为独立插件安装。请先安装「洛雪兼容环境」插件，'
+          '再在其设置页导入洛雪音源。',
+        );
+      }
+      return v3.install(code: pluginCode, sourceUrl: null);
+    }
+    // v2 单文件制品优先走新版插件系统，不再做 LX→Ceru 字符串转换。
+    if (PluginArtifactReader.tryRead(pluginCode) != null) {
+      if (type == 'lx') {
+        throw Exception(
+          '洛雪音源不能作为独立插件安装。请先安装「洛雪兼容环境」v2 插件，'
+          '再在其设置页导入洛雪音源。',
+        );
+      }
+      return v2.install(code: pluginCode, sourceUrl: null);
+    }
 
     _validatePluginCode(pluginCode, type);
 
@@ -161,6 +215,28 @@ class PluginService {
 
     if (pluginCode.trim().isEmpty) {
       throw Exception('下载的文件内容为空');
+    }
+
+    // 在线导入同样先嗅探版本，避免 v3 成品被 v2 校验拒绝。
+    if (V3ArtifactReader.sniffManifestVersion(pluginCode) == 3 ||
+        V3ArtifactReader.tryRead(pluginCode) != null) {
+      if (type == 'lx') {
+        throw Exception(
+          '洛雪音源不能作为独立插件安装。请先安装「洛雪兼容环境」插件，'
+          '再在其设置页导入洛雪音源。',
+        );
+      }
+      return v3.install(code: pluginCode, sourceUrl: url);
+    }
+    // v2 单文件制品（URL 下载）同样走新版插件系统。
+    if (PluginArtifactReader.tryRead(pluginCode) != null) {
+      if (type == 'lx') {
+        throw Exception(
+          '洛雪音源不能作为独立插件安装。请先安装「洛雪兼容环境」v2 插件，'
+          '再在其设置页导入洛雪音源。',
+        );
+      }
+      return v2.install(code: pluginCode, sourceUrl: url);
     }
 
     _validatePluginCode(pluginCode, type);
@@ -314,17 +390,12 @@ class PluginService {
         throw Exception('澜音插件格式校验失败：代码中未找到cerumusic关键字');
       }
     } else if (type == 'lx') {
-      // LX plugins typically contain lx-related identifiers.
-      // Check multiple common patterns to be more lenient.
-      final lowerCode = code.toLowerCase();
-      final hasLxKeyword = lowerCode.contains('lx');
-      final hasModuleExports = lowerCode.contains('module.exports');
-      final hasLxComment = RegExp(r'/\*[\s\S]*@name[\s\S]*\*/').hasMatch(code);
-      if (!hasLxKeyword && !hasModuleExports && !hasLxComment) {
-        throw Exception(
-          '洛雪插件格式校验失败：代码中未找到lx关键字或module.exports',
-        );
-      }
+      // 新版 CeruMusic v2 不再允许把裸 LX 脚本当独立音源安装。
+      // LX 脚本必须作为 Guest 导入到「洛雪兼容环境」v2 插件中。
+      throw Exception(
+        '洛雪音源不能作为独立插件安装。请先安装「洛雪兼容环境」v2 插件，'
+        '再在其设置页导入洛雪音源。',
+      );
     }
   }
 
@@ -403,6 +474,9 @@ class PluginService {
   }
 
   Future<void> initializePlugins() async {
+    // v2/v3 插件由各自服务独立激活（隔离运行时 + Provider 路由）。
+    await v2.initialize();
+    await v3.initialize();
     final plugins = await _normalizeEnabledPlugins(await loadPlugins());
     _unloadAllPlugins();
     print('[PluginService] 开始初始化插件，共 ${plugins.length} 个插件');
@@ -412,6 +486,8 @@ class PluginService {
         '[PluginService] 检查插件: ${plugin.name}, isEnabled: ${plugin.isEnabled}',
       );
       if (!plugin.isEnabled || plugin.filePath == null) continue;
+      // v2 插件已在 V2PluginService.initialize() 中激活，这里不能再按 v1 方式加载。
+      if (plugin.isV2) continue;
 
       try {
         print('[PluginService] 加载插件文件: ${plugin.filePath}');
@@ -484,8 +560,22 @@ class PluginService {
   }
 
   Future<void> uninstallPlugin(String id) async {
+    // 同上：v2 插件不在 v1 列表里，必须先查 v2 存储。
+    final v2Plugins = await v2.loadPlugins();
+    final v2Plugin = v2Plugins.where(
+        (p) => (p.manifestId ?? p.id) == id || p.id == id).firstOrNull;
+    if (v2Plugin != null) {
+      await v2.uninstall(v2Plugin.manifestId ?? id);
+      return;
+    }
+
     final plugins = await loadPlugins();
     final plugin = plugins.where((p) => p.id == id).firstOrNull;
+
+    if (plugin?.isV2 == true) {
+      await v2.uninstall(plugin!.manifestId ?? id);
+      return;
+    }
 
     if (plugin?.filePath != null) {
       final file = File(plugin!.filePath!);
@@ -505,6 +595,16 @@ class PluginService {
   }
 
   Future<void> togglePlugin(String id, bool isEnabled) async {
+    // v2 插件保存在独立 key（installed_v2_plugins）下，必须先查它；
+    // 否则 loadPlugins() 只返回 v1 列表，index==-1 直接 return，关闭按钮无效。
+    final v2Plugins = await v2.loadPlugins();
+    final v2Index = v2Plugins.indexWhere(
+        (p) => (p.manifestId ?? p.id) == id || p.id == id);
+    if (v2Index >= 0) {
+      await v2.setEnabled(v2Plugins[v2Index].manifestId ?? id, isEnabled);
+      return;
+    }
+
     final plugins = await loadPlugins();
     final index = plugins.indexWhere((p) => p.id == id);
     if (index == -1) return;
@@ -606,18 +706,9 @@ class PluginService {
       // LX plugins call lx.send('updateAlert', ...) during initialization
       // (inside loadPlugin). If we subscribe after, the broadcast stream
       // drops the event since there are no subscribers yet.
-      final subscription = host.updateNotices.listen((notice) {
-        final enriched = {
-          ...notice,
-          'pluginName': plugin.name,
-          'pluginVersion': plugin.version,
-          'pluginId': plugin.id,
-        };
-        _updateNoticeController.add(enriched);
-        // Buffer the notice so the UI can retrieve it even if the page
-        // is not currently open.
-        _bufferedUpdateNotices.add(enriched);
-      });
+      final subscription = host.updateNotices.listen(
+        (notice) => _emitUpdateNotice(notice, plugin),
+      );
       _noticeSubscriptions.add(subscription);
 
       await host.loadPlugin(
@@ -755,6 +846,8 @@ class PluginService {
 
   void dispose() {
     _unloadAllPlugins();
+    v2.dispose();
+    v3.dispose();
     _updateNoticeController.close();
   }
 }

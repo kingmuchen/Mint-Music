@@ -60,4 +60,12 @@ class DiscoverRepository {
   Future<Playlist?> getPlaylistDetail(String playlistId) async {
     return _manager.getPlaylistDetail(playlistId);
   }
+
+  /// 插件账号歌单的详情：必须指定 ownerId，避免被同平台的其他音源插件接管。
+  Future<Playlist?> getPluginPlaylistDetail(
+    String playlistId, {
+    required String pluginId,
+  }) async {
+    return _manager.getPlaylistDetail(playlistId, ownerId: pluginId);
+  }
 }

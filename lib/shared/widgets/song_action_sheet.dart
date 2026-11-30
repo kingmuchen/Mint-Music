@@ -650,7 +650,7 @@ class _SongActionSheetState extends ConsumerState<SongActionSheet> {
             Icon(Icons.lyrics, size: 22, color: colors.textSecondary),
             const SizedBox(width: AppSpacing.md),
             Text(
-              context.tr('歌词设置'),
+              context.tr('播放与歌词'),
               style: TextStyle(fontSize: 15, color: colors.textSecondary),
             ),
           ],
@@ -707,12 +707,12 @@ class _SongActionSheetState extends ConsumerState<SongActionSheet> {
                   endIndent: 16,
                   color: AppColors.divider,
                 ),
-                // 显示罗马音
+                // 显示音译（对齐 CeruMusic v3：默认关闭，切换即时生效）
                 _lyricSettingSwitch(
                   ctx,
                   container,
                   icon: Icons.abc,
-                  title: ctx.tr('显示罗马音'),
+                  title: ctx.tr('显示音译'),
                   provider: lyricShowRomanProvider,
                   getter: (c) => c.read(lyricShowRomanProvider),
                   setter: (c, v) =>

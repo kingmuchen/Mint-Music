@@ -16,7 +16,7 @@ class PluginSourceInfo {
 
 /// 插件测试用：插件宿主声明的一个音源。
 ///
-/// [id] 为规范化后的音源标识（内置五源映射为 wy/kg/kw/tx/mg，
+/// [id] 为规范化后的音源标识（标准平台音源映射为 wy/kg/kw/tx/mg，
 /// 其余音源沿用插件声明名），供搜索与链接解析使用。
 class PluginSourceSpec {
   final String id;
@@ -235,7 +235,7 @@ class SourceInfo {
 
   const SourceInfo({required this.id, required this.name});
 
-  static const List<SourceInfo> builtInSources = [
+  static const List<SourceInfo> _knownSources = [
     SourceInfo(id: 'wy', name: '网易云音乐'),
     SourceInfo(id: 'kg', name: '酷狗音乐'),
     SourceInfo(id: 'kw', name: '酷我音乐'),
@@ -244,7 +244,7 @@ class SourceInfo {
   ];
 
   static String getNameById(String id) {
-    return builtInSources
+    return _knownSources
         .firstWhere(
           (s) => s.id == id,
           orElse: () => const SourceInfo(id: '', name: '未知音源'),

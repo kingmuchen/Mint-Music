@@ -4,7 +4,10 @@ import 'package:dio/dio.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import '../../plugin/data/v2/plugin_artifact_reader.dart';
+import '../../plugin/data/v3/v3_artifact_reader.dart';
 import '../domain/models/plugin_info.dart';
+import 'ceru_market.dart';
 
 class PluginRepository {
   static const _key = 'installed_plugins';
@@ -258,14 +261,43 @@ class PluginRepository {
     return url;
   }
 
+  /// 老版本从 Ceru 市场安装时保存的是仓库首页，无法确定具体 JS 文件；
+  /// 这里用官方目录反查文件名，回退到可直接下载的 raw 地址。
+  bool _isCeruRepositoryRootUrl(String url) {
+    const roots = [
+      'https://github.com/hebijunge/musicfree-plugins',
+      'https://hebijunge.github.io/musicfree-plugins',
+      'https://cdn.jsdelivr.net/gh/hebijunge/musicfree-plugins@master',
+    ];
+    return roots.any((root) => url == root || url == '$root/');
+  }
+
   /// Check if a plugin has an update available by fetching its updateUrl
   /// and comparing the version number.
-  Future<PluginUpdateResult> checkPluginUpdate(PluginInfo plugin) async {
+  Future<PluginUpdateResult> checkPluginUpdate(
+    PluginInfo plugin, {
+    List<CeruMarketEntry>? marketCatalog,
+  }) async {
     if (plugin.updateUrl == null || plugin.updateUrl!.isEmpty) {
       return PluginUpdateResult(plugin: plugin, available: false);
     }
 
-    final url = _normalizeUpdateUrl(plugin.updateUrl!);
+    var url = _normalizeUpdateUrl(plugin.updateUrl!);
+    if (_isCeruRepositoryRootUrl(url)) {
+      final entry = marketCatalog?.where(
+        (e) => e.id == plugin.manifestId || e.name == plugin.name,
+      ).firstOrNull;
+      if (entry == null) {
+        return PluginUpdateResult(plugin: plugin, available: false);
+      }
+      final candidates = CeruMarketService.repositoryUrls(
+        'ceru-plugins/${entry.file}',
+      );
+      if (candidates.isEmpty) {
+        return PluginUpdateResult(plugin: plugin, available: false);
+      }
+      url = candidates.first;
+    }
 
     try {
       final response = await _dio.get(
@@ -307,21 +339,46 @@ class PluginRepository {
   }
 
   /// Check all installed plugins for updates.
-  Future<List<PluginUpdateResult>> checkAllPluginUpdates() async {
-    final plugins = await loadPlugins();
-    final results = <PluginUpdateResult>[];
+  ///
+  /// 传入的 [plugins] 可以是设置页合并后的 v1/v2/v3 列表；不传时保持
+  /// 启动检查的旧行为，只查 v1 插件。
+  Future<List<PluginUpdateResult>> checkAllPluginUpdates([
+    List<PluginInfo>? plugins,
+  ]) async {
+    final targets = plugins ?? await loadPlugins();
+    final withUpdateUrl = targets
+        .where((plugin) => plugin.updateUrl != null && plugin.updateUrl!.isNotEmpty)
+        .toList();
+    if (withUpdateUrl.isEmpty) return const [];
 
-    // Check updates in parallel with a small delay to avoid overwhelming
-    for (final plugin in plugins) {
-      if (plugin.updateUrl == null || plugin.updateUrl!.isEmpty) continue;
-      results.add(await checkPluginUpdate(plugin));
+    List<CeruMarketEntry>? catalog;
+    if (withUpdateUrl.any(
+      (plugin) =>
+          _isCeruRepositoryRootUrl(_normalizeUpdateUrl(plugin.updateUrl!)),
+    )) {
+      try {
+        catalog = await CeruMarketService().fetchCatalog();
+      } catch (e) {
+        print('[PluginRepository] 无法读取 Ceru 插件目录: $e');
+      }
     }
 
-    return results;
+    return Future.wait(
+      withUpdateUrl.map(
+        (plugin) => checkPluginUpdate(plugin, marketCatalog: catalog),
+      ),
+    );
   }
 
   /// Extract version string from plugin JS code.
   String? _extractVersionFromCode(String code) {
+    // Ceru v3/v2 制品的清单是静态字面量，优先从清单顶层读取版本，
+    // 避免误取插件内部依赖或注释里的 version。
+    final v3 = V3ArtifactReader.tryRead(code);
+    if (v3 != null) return v3.manifest.version;
+    final v2 = PluginArtifactReader.tryRead(code);
+    if (v2 != null) return v2.manifest.version;
+
     // Try common version patterns in JS plugin code
     // 1. @version X.Y.Z in comment header
     final commentVersion = RegExp(
@@ -341,7 +398,12 @@ class PluginRepository {
       return objectVersion.group(1);
     }
 
-    return null;
+    // 3. "version": "X.Y.Z" in JSON-like metadata
+    final jsonVersion = RegExp(
+      '"version"\\s*:\\s*"([^"]+)"',
+      caseSensitive: false,
+    ).firstMatch(code);
+    return jsonVersion?.group(1);
   }
 
   /// Compare two semantic version strings.
@@ -350,7 +412,10 @@ class PluginRepository {
     final remoteParts = _parseVersion(remote);
     final localParts = _parseVersion(local);
 
-    for (var i = 0; i < 3; i++) {
+    final length = remoteParts.length > localParts.length
+        ? remoteParts.length
+        : localParts.length;
+    for (var i = 0; i < length; i++) {
       final r = i < remoteParts.length ? remoteParts[i] : 0;
       final l = i < localParts.length ? localParts[i] : 0;
       if (r > l) return true;

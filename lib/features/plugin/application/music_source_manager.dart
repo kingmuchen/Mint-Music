@@ -3,15 +3,14 @@ import '../../player/domain/models/song.dart';
 import '../../player/domain/models/lyric_line.dart';
 import '../../discover/domain/models/playlist.dart';
 import '../../discover/domain/models/leaderboard.dart';
-import '../domain/music_source_provider.dart';
 import '../domain/plugin_types.dart';
 import '../data/plugin_service.dart';
 import '../data/plugin_host.dart';
-import '../data/netease_music_source.dart';
-import '../data/kugou_music_source.dart';
-import '../data/kw_music_source.dart';
-import '../data/tx_music_source.dart';
-import '../data/mg_music_source.dart';
+import '../data/v2/v2_plugin_host.dart';
+import 'v2/v2_plugin_service.dart';
+import '../data/v3/v3_plugin_host.dart';
+import 'v3/v3_plugin_service.dart';
+import 'v2/v2_song_adapter.dart';
 
 class _CacheEntry<T> {
   final T data;
@@ -25,10 +24,11 @@ class _CacheEntry<T> {
 
 class MusicSourceManager {
   final PluginService _pluginService;
-  final Map<String, MusicSourceProvider> _builtInSources = {};
 
   final Map<String, _CacheEntry<List<Playlist>>> _hotPlaylistsCache = {};
   final Map<String, _CacheEntry<Playlist?>> _playlistDetailCache = {};
+  /// 歌单歌曲数补全请求（同一歌单只发一次，Future 直接复用）。
+  final Map<String, Future<int?>> _playlistCountRequests = {};
   final Map<String, _CacheEntry<List<String>>> _searchSuggestionsCache = {};
   final Map<String, _CacheEntry<List<Song>>> _searchPageCache = {};
   final Map<String, _CacheEntry<String?>> _coverCache = {};
@@ -66,6 +66,7 @@ class MusicSourceManager {
     'kw': '酷我音乐',
     'tx': 'QQ音乐',
     'mg': '咪咕音乐',
+    'qs': '汽水音乐',
     'qsvip': '汽水VIP',
   };
 
@@ -75,6 +76,7 @@ class MusicSourceManager {
     '酷我音乐': 'kw',
     'QQ音乐': 'tx',
     '咪咕音乐': 'mg',
+    '汽水音乐': 'qs',
     '汽水VIP': 'qsvip',
   };
 
@@ -104,40 +106,36 @@ class MusicSourceManager {
     return false;
   }
 
+  late final V2PluginService _v2;
+  late final V3PluginService _v3;
+
   MusicSourceManager(this._pluginService) {
-    _builtInSources['wy'] = NeteaseMusicSource();
-    _builtInSources['kg'] = KugouMusicSource();
-    _builtInSources['kw'] = KuwoMusicSource();
-    _builtInSources['tx'] = QQMusicSource();
-    _builtInSources['mg'] = MiguMusicSource();
+    _v2 = _pluginService.v2;
+    _v3 = _pluginService.v3;
   }
 
-  void dispose() {
-    for (final entry in _builtInSources.entries) {
-      final source = entry.value;
-      try {
-        if (source is NeteaseMusicSource) source.dispose();
-        if (source is KugouMusicSource) source.dispose();
-      } catch (_) {}
-    }
-    _builtInSources.clear();
-  }
-
-  MusicSourceProvider? getBuiltInSource(String sourceId) {
-    return _builtInSources[sourceId];
-  }
-
-  List<SourceInfo> getAvailableSources() {
-    final sources = getPluginSupportedSources();
-    if (sources.isEmpty) {
-      return SourceInfo.builtInSources;
-    }
-    return sources;
-  }
+  void dispose() {}
 
   List<SourceInfo> getPluginSupportedSources() {
     final sources = <SourceInfo>[];
     final seenIds = <String>{};
+
+    // v2 插件（含互斥停用的已安装插件 + LX 动态上报音源）优先。
+    for (final provider in _v2.allProviderDescriptors) {
+      if (provider.id.isEmpty || seenIds.contains(provider.id)) continue;
+      seenIds.add(provider.id);
+      sources.add(SourceInfo(id: provider.id, name: provider.name));
+    }
+
+    // v3 插件音源（Flutter 兼容子集，复用 v2 Provider 协议）。
+    for (final host in _v3.hosts.values) {
+      for (final providerId in host.supportedSources) {
+        if (providerId.isEmpty || seenIds.contains(providerId)) continue;
+        seenIds.add(providerId);
+        sources.add(SourceInfo(id: providerId, name: _v3SourceName(host, providerId)));
+      }
+    }
+
     for (final host in _pluginService.enabledPlugins) {
       for (final source in host.sources) {
         String id;
@@ -163,6 +161,30 @@ class MusicSourceManager {
   List<SourceInfo> getSearchSupportedSources() {
     final sources = <SourceInfo>[];
     final seenIds = <String>{};
+
+    for (final provider in _v2.allProviderDescriptors) {
+      if (provider.id.isEmpty || seenIds.contains(provider.id)) continue;
+      // 优先用运行时宿主精确判定；无宿主时用 manifest 的 protocol 声明兜底。
+      final liveHost = _v2.getV2Provider(provider.id, null, 'tracks.search');
+      final supports = liveHost != null ||
+          provider.supportsProtocol('music.search@1');
+      if (!supports) continue;
+      seenIds.add(provider.id);
+      sources.add(SourceInfo(id: provider.id, name: provider.name));
+    }
+
+    for (final host in _v3.hosts.values) {
+      for (final providerId in host.supportedSources) {
+        if (seenIds.contains(providerId) ||
+            !host.supportsProvider(providerId, 'tracks.search')) {
+          continue;
+        }
+        seenIds.add(providerId);
+        sources.add(
+          SourceInfo(id: providerId, name: _v3SourceName(host, providerId)),
+        );
+      }
+    }
 
     for (final host in _pluginService.enabledPlugins) {
       for (final entry in host.sourceActions.entries) {
@@ -190,63 +212,88 @@ class MusicSourceManager {
       }
     }
 
-    for (final entry in _builtInSources.entries) {
-      if (!seenIds.contains(entry.key)) {
-        sources.add(
-          SourceInfo(
-            id: entry.key,
-            name: _sourceIdToName[entry.key] ?? entry.key,
-          ),
-        );
-        seenIds.add(entry.key);
-      }
-    }
-
     return sources;
   }
 
-  List<String> getSupportedQualitiesForSourceId(String sourceId) {
-    // 插件优先：返回 JS 插件定义的 qualities 列表
-    final host = _findPluginForSource(sourceId);
-    if (host != null) {
-      final pluginSourceId = _getSourceIdForHost(host, sourceId);
-      if (pluginSourceId != null) {
-        for (final source in host.sources) {
-          final knownId = _sourceNameToId[source.name];
-          final effectiveId =
-              knownId ??
-              source.name.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]'), '');
-          if (effectiveId == pluginSourceId && source.qualities.isNotEmpty) {
-            return source.qualities;
-          }
-        }
-        // 插件有该源的 action 但没有 source info，尝试通过 host.actionKeys 查找
-        for (final entry in host.sourceActions.entries) {
-          if (entry.key == pluginSourceId) {
-            final actions = entry.value;
-            if (actions.contains('musicUrl')) {
-              return _defaultQualities[sourceId] ?? ['128k', '320k', 'flac'];
-            }
-          }
-        }
-      }
+  /// 音质列表完全来自插件声明；插件未声明时返回空列表。
+  /// CeruMusic 的 `supportedSources[source].qualitys` 也是同样语义。
+  /// 插件音源在清单里声明的展示名（设置页「音源选择」卡片保存音质时的 key）。
+  ///
+  /// 设置页把每源音质按展示名存进 sourceQuality：内置源用中文名，插件源用
+  /// 插件清单里声明的名称。`am` 这类插件 id 不在内置映射表里，必须回查插件
+  /// 清单，否则读取音质设置时会被当成「未配置」而退回全局音质。
+  String? pluginSourceName(String sourceId) {
+    for (final source in getPluginSupportedSources()) {
+      if (source.id != sourceId) continue;
+      if (source.name.isNotEmpty) return source.name;
     }
-    // 无插件时回退到内置默认
-    return _defaultQualities[sourceId] ?? ['128k', '320k', 'flac'];
+    return null;
   }
 
-  static const Map<String, List<String>> _defaultQualities = {
-    'wy': ['128k', '320k', 'flac', 'flac24bit', 'hires', 'atmos'],
-    'tx': ['128k', '320k', 'flac', 'flac24bit', 'hires', 'atmos', 'master'],
-    'kg': ['128k', '320k', 'flac', 'flac24bit', 'hires'],
-    'kw': ['128k', '320k', 'flac', 'flac24bit', 'hires'],
-    'mg': ['128k', '320k', 'flac', 'flac24bit', 'hires', 'atmos', 'master'],
-  };
+  /// 音质档位顺序，与 CeruMusic SDK 的 quality order 一致。
+  static const List<String> qualityOrder = <String>[
+    '128k',
+    '192k',
+    '320k',
+    'flac',
+    'flac24bit',
+    'hires',
+    'atmos',
+    'master',
+    '24bit',
+  ];
+
+  /// 请求音质不被支持时的降级选择（对齐 CeruMusic SDK `selectQuality`）：
+  /// 优先请求值本身，其次「不高于请求值的最高档」，最后取最低档。
+  /// 旧实现直接用 `supported.last`（最高档），用户选 320k 却可能被解析成
+  /// hires，既无必要地慢，也会把不支持高品质的音源逼到解码失败。
+  String pickSupportedQuality(List<String> supported, String requested) {
+    if (supported.isEmpty) return requested;
+    if (supported.contains(requested)) return requested;
+    final index = qualityOrder.indexOf(requested);
+    if (index > 0) {
+      for (var i = index - 1; i >= 0; i--) {
+        final candidate = qualityOrder[i];
+        if (supported.contains(candidate)) return candidate;
+      }
+    }
+    for (final candidate in qualityOrder) {
+      if (supported.contains(candidate)) return candidate;
+    }
+    return supported.first;
+  }
+
+  List<String> getSupportedQualitiesForSourceId(String sourceId) {
+    final v2Qualities = _getV2Qualities(sourceId);
+    if (v2Qualities.isNotEmpty) return v2Qualities;
+
+    // v3 插件同样在清单里声明音质（`provides.providers[].qualities`）。
+    // 之前只有 v2 与旧版 LX 宿主有查询分支，v3 音源拿到的音质列表恒为空，
+    // 全屏播放页的音质按钮因此整个不显示。
+    final v3Qualities = _getV3Qualities(sourceId);
+    if (v3Qualities.isNotEmpty) return v3Qualities;
+
+    final host = _findPluginForSource(sourceId);
+    if (host == null) return const <String>[];
+    final pluginSourceId = _getSourceIdForHost(host, sourceId);
+    if (pluginSourceId == null) return const <String>[];
+
+    for (final source in host.sources) {
+      final knownId = _sourceNameToId[source.name];
+      final effectiveId =
+          knownId ??
+          source.name.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]'), '');
+      if (effectiveId == pluginSourceId) {
+        return List<String>.from(source.qualities);
+      }
+    }
+    return const <String>[];
+  }
 
   /// 插件测试：返回指定插件宿主声明的音源与各源音质列表。
   ///
-  /// 音源名规范化为内置源 id（如"酷我音乐"→kw），未声明的源沿用插件
-  /// 原名作为 id；插件未声明音质时回退到该源的内置默认音质。
+  /// 音源名规范化为标准平台 id（如"酷我音乐"→kw），未声明的源沿用插件
+  /// 原名作为 id；音质列表只取插件声明，未声明时为空。
   List<PluginSourceSpec> getHostSourceSpecs(PluginHost host) {
     final specs = <PluginSourceSpec>[];
     final seenIds = <String>{};
@@ -257,9 +304,7 @@ class MusicSourceManager {
           : source.name.trim();
       if (id.isEmpty || seenIds.contains(id)) continue;
       seenIds.add(id);
-      final qualities = source.qualities.isNotEmpty
-          ? source.qualities
-          : (_defaultQualities[id] ?? const ['128k', '320k', 'flac']);
+      final qualities = List<String>.from(source.qualities);
       specs.add(
         PluginSourceSpec(id: id, name: source.name, qualities: qualities),
       );
@@ -271,7 +316,7 @@ class MusicSourceManager {
   ///
   /// 与插件启用后的实际播放路径保持一致：插件自己的搜索结果携带完整
   /// LX 元数据（songmid/hash/songId 等），供后续 musicUrl 解析使用；
-  /// 宿主不支持搜索或无结果时回退常规搜索（插件优先，再内置源）。
+  /// 宿主不支持搜索或无结果时回退常规搜索（插件优先，再 v2 Provider）。
   Future<List<Song>> searchViaHost(
     PluginHost host,
     String query, {
@@ -325,28 +370,19 @@ class MusicSourceManager {
       }
     }
 
-    final builtInResults = await searchBuiltIn(
+    // 内置源已移除：插件自身搜索无结果时，再试 v2 Provider 搜索。
+    final v2Results = await _searchViaV2(
+      effectiveSourceId,
       query,
-      sourceId: effectiveSourceId,
+      page: 1,
       limit: limit,
     );
-    if (builtInResults.isNotEmpty) return builtInResults;
-
-    // Unknown/custom sources have no built-in adapter. Give another enabled
-    // host for the same source a chance to provide provider-compatible data.
-    if (!_builtInSources.containsKey(effectiveSourceId)) {
-      return search(query, sourceId: effectiveSourceId, limit: limit);
-    }
+    if (v2Results.isNotEmpty) return v2Results;
     return const [];
   }
 
-  /// Search only the built-in adapter for [sourceId].
-  ///
-  /// Resolver-only LX plugins still require provider-specific IDs such as
-  /// `songmid`, `hash`, or `copyrightId`. A result from another provider is not
-  /// interchangeable even when its title and artist match, so plugin tests use
-  /// this path to obtain metadata from the same provider.
-  Future<List<Song>> searchBuiltIn(
+  /// 通过 v2 Provider 搜索指定音源，供插件测试获取参考曲目元数据。
+  Future<List<Song>> searchViaProvider(
     String query, {
     required String sourceId,
     int page = 1,
@@ -354,17 +390,7 @@ class MusicSourceManager {
   }) async {
     if (query.isEmpty) return const [];
     final effectiveSourceId = _canonicalSourceId(sourceId);
-    final builtIn = _builtInSources[effectiveSourceId];
-    if (builtIn == null) return const [];
-    try {
-      return await builtIn.search(query, page: page, limit: limit);
-    } catch (e) {
-      print(
-        '[MusicSourceManager] built-in direct search failed: '
-        'source=$effectiveSourceId error=$e',
-      );
-      return const [];
-    }
+    return _searchViaV2(effectiveSourceId, query, page: page, limit: limit);
   }
 
   PluginHost? _findPluginForSource(String sourceId) {
@@ -374,7 +400,13 @@ class MusicSourceManager {
 
   String _canonicalSourceId(String sourceId) {
     final normalized = sourceId.trim().toLowerCase();
-    if (_builtInSources.containsKey(normalized)) return normalized;
+    // 内置源已移除；标准平台 ID 仍然直接规范化。
+    if (const ['wy', 'kg', 'kw', 'tx', 'mg', 'qs', 'qsvip'].contains(normalized)) {
+      return normalized;
+    }
+    // 官方 ceru.* 插件的长 id（netease/kugou/...）归一到平台短 id。
+    final aliased = V2PluginHost.canonicalSourceId(normalized);
+    if (aliased != normalized) return aliased;
 
     for (final entry in _sourceNameToId.entries) {
       if (entry.key.toLowerCase() == normalized || entry.value == normalized) {
@@ -444,8 +476,276 @@ class MusicSourceManager {
     return null;
   }
 
-  String _resolvePluginSourceId(String sourceId) {
-    return sourceId;
+  /// v3 插件在清单里声明的音源名称，缺失时退回 provider id。
+  String _v3SourceName(V3PluginHost host, String providerId) {
+    for (final decl in host.manifest.providerDecls) {
+      if (decl['id']?.toString() != providerId) continue;
+      final name = decl['name']?.toString();
+      if (name != null && name.isNotEmpty) return name;
+    }
+    return providerId;
+  }
+
+  /// 对指定 source 调用 Provider 方法，返回所有候选插件的原始 JSON。
+  ///
+  /// 不能拿到第一个「非空字符串」就停：插件可能返回 `{"items":[]}`，
+  /// 这时应继续尝试后面的实现，否则先安装的插件会遮蔽真正有数据的插件。
+  Future<List<String>> _invokeV2ProviderRawCandidates(
+    String sourceId,
+    String method,
+    List<Object?> args, {
+    String? ownerId,
+  }) async {
+    final candidates = <String>[];
+
+    // 账号歌单详情必须回到同一个插件，否则会丢失登录态。
+    if (ownerId != null) {
+      try {
+        final raw = await _v2.invokeProvider(
+          sourceId,
+          method,
+          args,
+          ownerId: ownerId,
+        );
+        if (raw != null && raw.isNotEmpty) candidates.add(raw);
+      } catch (e) {
+        print('[MusicSourceManager] v2 $method 失败: $ownerId, $e');
+      }
+      for (final host in _orderedV3Hosts(sourceId)) {
+        if (host.pluginId != ownerId) continue;
+        final raws =
+            await _invokeV3ProviderCandidates(host, sourceId, method, args);
+        if (raws.isNotEmpty) candidates.add(raws.first);
+      }
+      return candidates;
+    }
+
+    for (final host in _v2.hostsFor(sourceId, method)) {
+      if (!host.supportsProvider(sourceId, method)) continue;
+      try {
+        final raw = await host.invokeProvider(sourceId, method, args);
+        if (raw != null && raw.isNotEmpty) candidates.add(raw);
+      } catch (e) {
+        print('[MusicSourceManager] v2 $method 失败: $sourceId, $e');
+      }
+    }
+    // v3 插件复用同一 Provider 协议，v2 无实现时回退到 v3。
+    // 用户在设置页选定的平台实现优先，其余按安装顺序兜底。
+    for (final host in _orderedV3Hosts(sourceId)) {
+      if (!host.supportsProvider(sourceId, method)) continue;
+      candidates.addAll(
+        await _invokeV3ProviderCandidates(host, sourceId, method, args),
+      );
+    }
+    return candidates;
+  }
+
+  /// CeruMusic 的 `tracks.suggest` 传关键词字符串，部分旧插件只认
+  /// `{query}` 对象；两种参数都尝试，字符串优先。
+  Future<List<String>> _invokeV3ProviderCandidates(
+    V3PluginHost host,
+    String sourceId,
+    String method,
+    List<Object?> args,
+  ) async {
+    final argLists = <List<Object?>>[args];
+    if (method == 'tracks.suggest' && args.isNotEmpty && args.first is Map) {
+      argLists.insert(0, [(args.first as Map)['query']?.toString() ?? '']);
+    }
+    final candidates = <String>[];
+    for (final argList in argLists) {
+      try {
+        final raw = await host.invokeProvider(sourceId, method, argList);
+        if (raw != null && raw.isNotEmpty) candidates.add(raw);
+      } catch (e) {
+        print('[MusicSourceManager] v3 $method 失败: $sourceId, $e');
+      }
+    }
+    return candidates;
+  }
+
+  /// 对指定 source 调用 Provider 方法（对齐 CeruMusic 的 invokeV2Provider）。
+  Future<String?> _invokeV2ProviderForSource(
+    String sourceId,
+    String method,
+    List<Object?> args, {
+    String? ownerId,
+  }) async {
+    final candidates = await _invokeV2ProviderRawCandidates(
+      sourceId,
+      method,
+      args,
+      ownerId: ownerId,
+    );
+    return candidates.isEmpty ? null : candidates.first;
+  }
+
+  /// 听歌识曲：按 CeruMusic 走插件 `recognize` action，宿主不直连平台 API。
+  Future<dynamic> recognizeWithPlugin(
+    String sourceId, {
+    required String fingerprint,
+    required double duration,
+  }) {
+    return _invokeSourceActionAny(sourceId, 'recognize', {
+      'source': sourceId,
+      'fp': fingerprint,
+      'duration': duration,
+    });
+  }
+
+  /// 调用插件注册的 action（热门搜索、搜索建议等）。
+  /// v2 没有实现时回退到 v3，两代插件共用同一批 action 名称。
+  Future<dynamic> _invokeSourceActionAny(
+    String sourceId,
+    String action,
+    Map<String, dynamic> input,
+  ) async {
+    final v2Result = await _v2.invokeSourceAction(sourceId, action, input);
+    if (v2Result != null) return v2Result;
+    // v3 插件可能注册 'search.hot' 或 'action:search.hot' 两种写法。
+    final names = <String>[action];
+    if (!action.startsWith('action:')) names.add('action:$action');
+    for (final host in _v3.hostsFor(sourceId)) {
+      final matched = names.where(host.actions.contains).toList();
+      if (matched.isEmpty) continue;
+      try {
+        final raw = await host.invokeAction(matched.first, {
+          ...input,
+          'source': sourceId,
+        });
+        if (raw == null || raw.isEmpty) continue;
+        // v3 action 返回 JSON 字符串，解析成结构再交给既有解析逻辑。
+        try {
+          return jsonDecode(raw);
+        } catch (_) {
+          return raw;
+        }
+      } catch (e) {
+        print('[MusicSourceManager] v3 action $action 失败: $sourceId, $e');
+      }
+    }
+    return null;
+  }
+
+  /// 判断 Provider 返回是否真的带数据，而不是一个合法的空分页。
+  bool _mapHasPayload(Map<String, dynamic> map) {
+    if (map.isEmpty) return false;
+    for (final key in ['items', 'list', 'data', 'tags', 'hotWords', 'words']) {
+      final value = map[key];
+      if (value is List) return value.isNotEmpty;
+      if (value is Map) return value.isNotEmpty;
+    }
+    return true;
+  }
+
+  /// 对指定 source 调用 Provider 方法并解析成 Map。
+  Future<Map<String, dynamic>?> _invokeV2ProviderMap(
+    String sourceId,
+    String method,
+    List<Object?> args, {
+    String? ownerId,
+  }) async {
+    final raws = await _invokeV2ProviderRawCandidates(
+      sourceId,
+      method,
+      args,
+      ownerId: ownerId,
+    );
+    for (final raw in raws) {
+      try {
+        final decoded = jsonDecode(raw);
+        if (decoded is Map<String, dynamic> && _mapHasPayload(decoded)) {
+          return decoded;
+        }
+        // v3 的 tracks.hotSearch / tracks.suggest 直接返回字符串数组。
+        if (decoded is List &&
+            decoded.isNotEmpty &&
+            decoded.every((e) => e is String)) {
+          return {'items': decoded};
+        }
+      } catch (_) {
+        continue;
+      }
+    }
+    return null;
+  }
+
+  /// 歌单/榜单类请求首次调用偶尔返回空（插件网络冷启动），
+  /// 延迟 300ms 再试一次；CeruMusic 的 SDK 内部同样有 2~3 次重试。
+  Future<Map<String, dynamic>?> _invokeV2ListMap(
+    String sourceId,
+    String method,
+    List<Object?> args,
+  ) async {
+    final first = await _invokeV2ProviderMap(sourceId, method, args);
+    if (first != null && first.isNotEmpty) return first;
+    await Future<void>.delayed(const Duration(milliseconds: 300));
+    return _invokeV2ProviderMap(sourceId, method, args);
+  }
+
+  /// v3 插件按用户选定的平台实现优先排序，其余按安装顺序兜底。
+  List<V3PluginHost> _orderedV3Hosts(String sourceId) {
+    final hosts = _v3.hostsFor(sourceId).toList();
+    final owner = _v3.providerOwner(sourceId);
+    if (owner == null) return hosts;
+    hosts.sort((a, b) {
+      if (a.pluginId == owner) return -1;
+      if (b.pluginId == owner) return 1;
+      return 0;
+    });
+    return hosts;
+  }
+
+  /// 通过 v2 Provider 的 `tracks.search` 搜索。
+  Future<List<Song>> _searchViaV2(
+    String sourceId,
+    String query, {
+    required int page,
+    required int limit,
+  }) async {
+    final searchRequest = {
+      'query': query,
+      'kinds': ['track'],
+      'filters': <String, dynamic>{},
+      if (page > 1) 'cursor': page.toString(),
+      'limit': limit,
+    };
+    for (final host in _v2.hostsFor(sourceId, 'tracks.search')) {
+      if (!host.supportsProvider(sourceId, 'tracks.search')) continue;
+      try {
+        final raw = await host.invokeProvider(
+          sourceId,
+          'tracks.search',
+          [searchRequest],
+        );
+        final songs = V2SongAdapter.parseSearchPage(raw, sourceId);
+        if (songs.isNotEmpty) {
+          print('[MusicSourceManager] v2 Provider 搜索成功: $sourceId, ${songs.length} 首');
+          return songs;
+        }
+      } catch (e) {
+        print('[MusicSourceManager] v2 Provider 搜索失败: $sourceId, $e');
+      }
+    }
+    // v3 插件复用同一 Provider 协议，v2 无实现时回退到 v3。
+    for (final host in _orderedV3Hosts(sourceId)) {
+      if (!host.supportsProvider(sourceId, 'tracks.search')) continue;
+      try {
+        final raw = await host.invokeProvider(
+          sourceId,
+          'tracks.search',
+          [searchRequest],
+        );
+        final songs = V2SongAdapter.parseSearchPage(raw, sourceId);
+        if (songs.isNotEmpty) {
+          print('[MusicSourceManager] v3 Provider 搜索成功: $sourceId, ${songs.length} 首');
+          return songs;
+        }
+      } catch (e) {
+        print('[MusicSourceManager] v3 Provider 搜索失败: $sourceId, $e');
+      }
+    }
+    return const <Song>[];
   }
 
   Future<List<Song>> search(
@@ -461,19 +761,29 @@ class MusicSourceManager {
     final cached = _searchPageCache[cacheKey];
     if (cached != null && cached.isValid) return cached.data;
 
+    // v2 Provider 优先（洛雪兼容环境自身的 search 实现，不依赖 LX 子插件）。
+    final v2Results = await _searchViaV2(
+      effectiveSourceId,
+      query,
+      page: page,
+      limit: limit,
+    );
+    if (v2Results.isNotEmpty) {
+      _searchPageCache[cacheKey] = _CacheEntry(v2Results, _searchResultsTTL);
+      return v2Results;
+    }
+
     final hosts = _findPluginHostsForSource(effectiveSourceId);
     for (final host in hosts) {
       final pluginSourceId = _getSourceIdForHost(host, effectiveSourceId);
       if (pluginSourceId != null) {
-        final resolvedSourceId = _resolvePluginSourceId(pluginSourceId);
-
-        if (host.supportsSearch(resolvedSourceId)) {
+        if (host.supportsSearch(pluginSourceId)) {
           try {
             print(
               '[MusicSourceManager] 尝试插件搜索: source=$sourceId, query=$query',
             );
             final resultJson = await host.search(
-              resolvedSourceId,
+              pluginSourceId,
               query,
               page: page,
               limit: limit,
@@ -502,7 +812,7 @@ class MusicSourceManager {
 
           try {
             final resultJson = await host.searchWithHandler(
-              resolvedSourceId,
+              pluginSourceId,
               query,
               page: page,
               limit: limit,
@@ -532,23 +842,8 @@ class MusicSourceManager {
       }
     }
 
-    final builtIn = _builtInSources[effectiveSourceId];
-    if (builtIn != null) {
-      try {
-        print('[MusicSourceManager] 使用内置源搜索: source=$sourceId, query=$query');
-        final results = await builtIn.search(query, page: page, limit: limit);
-        print(
-          '[MusicSourceManager] 内置源搜索完成: source=$sourceId, 结果数量=${results.length}',
-        );
-        _searchPageCache[cacheKey] = _CacheEntry(results, _searchResultsTTL);
-        return results;
-      } catch (e) {
-        print('[MusicSourceManager] Built-in search failed for $sourceId: $e');
-        return [];
-      }
-    }
-
-    print('[MusicSourceManager] 没有找到可用的搜索源: $sourceId');
+    // 已移除内置 Dart 音源：完全走插件（v2 Provider 优先，其次旧版 LX 插件）。
+    print('[MusicSourceManager] 没有找到可用的插件搜索源: $sourceId');
     return [];
   }
 
@@ -573,16 +868,6 @@ class MusicSourceManager {
 
     final results = <String, List<Song>>{};
     final remainingIds = List<String>.from(ids);
-    final sourceOrder = ['wy', 'kg', 'tx', 'kw', 'mg'];
-    remainingIds.sort((a, b) {
-      final ai = sourceOrder.indexOf(a);
-      final bi = sourceOrder.indexOf(b);
-      if (ai == -1 && bi == -1) return 0;
-      if (ai == -1) return 1;
-      if (bi == -1) return -1;
-      return ai.compareTo(bi);
-    });
-
     while (remainingIds.isNotEmpty) {
       if (requestId != _searchRequestId) {
         print('[MusicSourceManager] 搜索查询已变更，取消聚合搜索');
@@ -629,6 +914,39 @@ class MusicSourceManager {
     if (cached != null && cached.isValid) {
       print('[MusicSourceManager] 搜索建议缓存命中: $cacheKey');
       return cached.data;
+    }
+
+    // CeruMusic：先试插件级 search.tips action（洛雪兼容环境与澜音 v3
+    // 都只注册这个 action），v2 没有实现时继续回退到 v3。
+    final tips = await _invokeSourceActionAny(
+      sourceId,
+      'search.tips',
+      {'source': sourceId, 'query': query},
+    );
+    if (tips != null) {
+      final suggestions = V2SongAdapter.parseStringList(tips);
+      if (suggestions.isNotEmpty) {
+        _searchSuggestionsCache[cacheKey] =
+            _CacheEntry(suggestions, _searchResultsTTL);
+        return suggestions;
+      }
+    }
+
+    // 标准协议：tracks.suggest provider。CeruMusic 传关键词字符串，
+    // 旧插件可能只认 {query}；两者都会由 _invokeV3ProviderCandidates 尝试。
+    final suggestMap = await _invokeV2ProviderMap(sourceId, 'tracks.suggest', [
+      query,
+    ]) ??
+        await _invokeV2ProviderMap(sourceId, 'tracks.suggest', [
+          {'query': query},
+        ]);
+    if (suggestMap != null) {
+      final suggestions = V2SongAdapter.parseStringList(suggestMap);
+      if (suggestions.isNotEmpty) {
+        _searchSuggestionsCache[cacheKey] =
+            _CacheEntry(suggestions, _searchResultsTTL);
+        return suggestions;
+      }
     }
 
     final requestId = ++_suggestRequestId;
@@ -705,6 +1023,17 @@ class MusicSourceManager {
     String sourceId = 'wy',
   }) async {
     final effectiveSourceId = _canonicalSourceId(sourceId);
+    // 聚合模式会逐源进入这里，每个源都要按 CeruMusic 契约先试 search.tips。
+    final tips = await _invokeSourceActionAny(
+      effectiveSourceId,
+      'search.tips',
+      {'source': effectiveSourceId, 'query': query},
+    );
+    if (tips != null) {
+      final suggestions = V2SongAdapter.parseStringList(tips);
+      if (suggestions.isNotEmpty) return suggestions;
+    }
+
     final hosts = _findPluginHostsForSource(effectiveSourceId);
     for (final host in hosts) {
       final pluginSourceId =
@@ -747,49 +1076,23 @@ class MusicSourceManager {
       } catch (_) {}
     }
 
-    final builtIn = _builtInSources[effectiveSourceId];
-    if (builtIn != null) {
-      try {
-        final suggestions = await builtIn.getSearchSuggestions(query);
-        if (suggestions.isNotEmpty) return suggestions;
-      } catch (_) {}
-
-      try {
-        final songs = await search(
-          query,
-          sourceId: effectiveSourceId,
-          page: 1,
-          limit: 8,
-        );
-        final suggestions = songs
-            .map((s) => '${s.title} - ${s.artist}')
-            .where((s) => s.trim().isNotEmpty)
-            .toList();
-        if (suggestions.isNotEmpty) return suggestions;
-      } catch (_) {}
-    }
-
+    // 内置源已移除；v2 search.tips 已在 getSearchSuggestions 里优先尝试。
     return [];
   }
 
   Future<List<String>> getHotSearchTags({String sourceId = 'wy'}) async {
-    // The search menu may contain a plugin's display/name ID instead of the
-    // canonical built-in ID. Resolve it before looking up the built-in source
-    // so hot search follows the same source mapping as search itself.
-    final effectiveSourceId = _canonicalSourceId(sourceId);
-    final builtIn = _builtInSources[effectiveSourceId];
-    if (builtIn != null) {
-      try {
-        final result = await builtIn.getHotSearchTags();
-        print(
-          '[MusicSourceManager] 热门搜索: source=$sourceId -> $effectiveSourceId, count=${result.length}',
-        );
-        return result;
-      } catch (_) {}
+    final v2Hot = await _invokeSourceActionAny(sourceId, 'search.hot', {});
+    if (v2Hot != null) {
+      final tags = V2SongAdapter.parseStringList(v2Hot);
+      if (tags.isNotEmpty) return tags;
     }
-
-    // Do not show hard-coded keywords when the selected source is unavailable.
-    // Returning an empty list lets the UI represent the actual source state.
+    // v2 标准协议：tracks.hotSearch provider。
+    final hotMap = await _invokeV2ProviderMap(sourceId, 'tracks.hotSearch', []);
+    if (hotMap != null) {
+      final tags = V2SongAdapter.parseStringList(hotMap);
+      if (tags.isNotEmpty) return tags;
+    }
+    // 插件 search.hot 无结果时返回空，让 UI 反映真实状态。
     return const <String>[];
   }
 
@@ -1115,7 +1418,7 @@ class MusicSourceManager {
 
   /// 解析一首歌在指定音质下的播放链接候选（与真实播放完全一致的路径）。
   ///
-  /// 播放链接由插件解析，其它内置源负责搜索等元数据。
+  /// 播放链接与搜索等元数据均由插件提供。
   /// [pluginHosts] 供插件测试传入被测宿主（隔离或共享），缺省时使用当前
   /// 已启用的插件宿主，保证测试结果与实际播放一致。
   Future<List<PluginMusicUrlResult>> getMusicUrlResultCandidates(
@@ -1184,7 +1487,101 @@ class MusicSourceManager {
       }
     }
 
+    // v2/v3 Provider: tracks.resolve（洛雪兼容环境会把请求转交选中的 LX Guest）。
+    final v2Qualities = includeQualityFallbacks
+        ? _qualityFallbackChain(quality, supported: _getV2Qualities(sourceId))
+        : <String>[quality];
+    // 两代运行时协议一致，v3 插件的 resolve 同样是 (resource, quality)。
+    final resolvers = <(String, Future<String?> Function(List<Object?>))>[];
+    for (final host in _v2.hostsFor(sourceId, 'tracks.resolve')) {
+      if (!host.supportsProvider(sourceId, 'tracks.resolve')) continue;
+      resolvers.add((
+        host.pluginId,
+        (args) => host.invokeProvider(sourceId, 'tracks.resolve', args),
+      ));
+    }
+    for (final host in _v3.hostsFor(sourceId)) {
+      if (!host.supportsProvider(sourceId, 'tracks.resolve')) continue;
+      resolvers.add((
+        host.pluginId,
+        (args) => _v3.invokeProviderForPlugin(
+          host.pluginId,
+          sourceId,
+          'tracks.resolve',
+          args,
+        ),
+      ));
+    }
+    final resolveStopwatch = Stopwatch()..start();
+    print('[MusicSourceManager] resolve 开始: source=$sourceId '
+        'quality=$quality resolvers=${resolvers.length}');
+    for (final resolver in resolvers) {
+      for (final candidateQuality in v2Qualities) {
+        try {
+          final raw = await resolver.$2(
+            V2SongAdapter.buildResolveArgs(song, candidateQuality),
+          );
+          print('[MusicSourceManager] resolve 返回: source=$sourceId '
+              'plugin=${resolver.$1} quality=$candidateQuality '
+              'elapsed=${resolveStopwatch.elapsedMilliseconds}ms '
+              'raw=${raw?.substring(0, raw.length > 240 ? 240 : raw.length)}');
+          final resolved =
+              V2SongAdapter.toMusicUrlResult(raw, candidateQuality);
+          if (resolved == null) continue;
+          final url = resolved.url.trim();
+          if (sourceId == 'kw' && _isKuwoPromptUrl(url)) continue;
+          if (url.isNotEmpty &&
+              _isValidAudioUrl(url) &&
+              !excludedUrls.contains(url) &&
+              !results.any((item) => item.url == url)) {
+            results.add(resolved);
+          }
+        } catch (e) {
+          print('[MusicSourceManager] resolve 失败: '
+              'source=$sourceId plugin=${resolver.$1} '
+              'quality=$candidateQuality error=$e');
+        }
+      }
+    }
+
     return results;
+  }
+
+  /// 该 source 是否由插件提供解析能力。
+  ///
+  /// 插件式音源（例如 Apple Music）需要先下载并整理音频分片再返回本地
+  /// URL，比常规 CDN 直链慢得多，播放控制器据此放宽 URL 解析超时。
+  bool hasResolvePlugin(String sourceId) {
+    if (_v2.hostsFor(sourceId, 'tracks.resolve').any(
+          (host) => host.supportsProvider(sourceId, 'tracks.resolve'),
+        )) {
+      return true;
+    }
+    return _v3.hostsFor(sourceId).any(
+          (host) => host.supportsProvider(sourceId, 'tracks.resolve'),
+        );
+  }
+
+  List<String> _getV2Qualities(String sourceId) {
+    // CeruMusic 只展示当前 playback 实现声明的音质；兼容环境会用选中
+    // Guest 上报的 qualities 覆盖父 manifest，不能对多个插件取并集。
+    final host = _v2.qualityHostFor(sourceId);
+    if (host == null) return const <String>[];
+    return _v2.effectiveQualities(host.pluginId, sourceId);
+  }
+
+  /// v3 插件清单声明的音质列表（`provides.providers[].qualities`）。
+  ///
+  /// 按用户选定的平台实现优先排序，与实际解析地址的插件保持一致；取第一个
+  /// 声明了音质的实现，不对多个插件取并集（与 CeruMusic 语义相同）。
+  List<String> _getV3Qualities(String sourceId) {
+    for (final host in _orderedV3Hosts(sourceId)) {
+      // 兼容环境的父清单列的是「可能支持」的音质；选中洛雪 Guest 后必须
+      // 改用 Guest 上报的音质（例如念心音源只有 128k/320k/flac）。
+      final qualities = _v3.effectiveQualities(host.pluginId, sourceId);
+      if (qualities.isNotEmpty) return qualities;
+    }
+    return const <String>[];
   }
 
   /// Quality order used after the current quality is rejected by the real
@@ -1197,13 +1594,10 @@ class MusicSourceManager {
     final pluginSourceId = host == null
         ? null
         : _getSourceIdForHost(host, sourceId);
-    final builtInQualities = _defaultQualities[sourceId];
-    return _qualityFallbackChain(
-      requested,
-      supported: host == null || pluginSourceId == null
-          ? builtInQualities
-          : _getPluginQualities(host, pluginSourceId),
-    );
+    final supported = host == null || pluginSourceId == null
+        ? _getV3Qualities(sourceId)
+        : _getPluginQualities(host, pluginSourceId);
+    return _qualityFallbackChain(requested, supported: supported);
   }
 
   String _urlHost(String url) {
@@ -1321,7 +1715,20 @@ class MusicSourceManager {
       '[MusicSourceManager] getLyric: source=$sourceId, songId=${song.id}, title=${song.title}',
     );
 
-    // 对齐 CeruMusic：插件优先
+    // 插件歌词：v2/v3 Provider tracks.lyrics（兼容环境自身的歌词实现）。
+    try {
+      final raw = await _invokeV2ProviderForSource(sourceId, 'tracks.lyrics', [
+        V2SongAdapter.buildLyricTrackRef(song, sourceId: sourceId),
+      ]);
+      final result = V2SongAdapter.parseLyrics(raw);
+      if (result != null && _hasLyric(result)) {
+        return result.lrc ?? result.crlyric;
+      }
+    } catch (e) {
+      print('[MusicSourceManager] getLyric 插件失败: $sourceId, $e');
+    }
+
+    // 对齐 CeruMusic：插件优先（旧版 LX 插件）
     final host = _findPluginForSource(sourceId);
     if (host != null) {
       final pluginSourceId = _getSourceIdForHost(host, sourceId);
@@ -1342,36 +1749,46 @@ class MusicSourceManager {
       }
     }
 
-    final builtIn = _builtInSources[sourceId];
-    print(
-      '[MusicSourceManager] getLyric: using built-in source: ${builtIn != null}',
-    );
-    if (builtIn != null) {
-      try {
-        print('[MusicSourceManager] getLyric: calling built-in getLyric');
-        final result = await builtIn.getLyric(song.id);
-        print(
-          '[MusicSourceManager] getLyric: built-in result: ${result != null ? "has ${result.length} chars" : "null"}',
-        );
-        return result;
-      } catch (e) {
-        print('[MusicSourceManager] getLyric: built-in error: $e');
-      }
-    }
-
-    print('[MusicSourceManager] getLyric: no source available');
+    print('[MusicSourceManager] getLyric: 插件均无歌词，source=$sourceId');
     return null;
   }
 
+  /// 歌词完全由插件提供（v2/v3 Provider 优先，其次旧版 LX 插件）。
+  /// 无可用插件或插件失败时返回 null，由 UI 显示「暂无歌词」。
   Future<LyricResult?> getLyricResult(Song song) async {
     final sourceId = song.source;
     if (sourceId == null) return null;
 
-    final builtIn = _builtInSources[sourceId];
-    LyricResult? pluginFallback;
-    LyricResult? builtInFallback;
+    // 插件歌词接口偶尔会长时间挂着，给固定超时避免拖住播放器。
+    final result = await _ignoreLyricError(
+      _fetchLyricFromPlugins(song).timeout(
+        const Duration(seconds: 10),
+        onTimeout: () => null,
+      ),
+      sourceId,
+      '插件',
+    );
+    if (result != null && _hasLyric(result)) return result;
+    return null;
+  }
 
-    // 0. 对齐 CeruMusic：插件优先于内建源
+  /// 插件侧的歌词：v2/v3 Provider `tracks.lyrics` 优先，其次旧插件 getLyricResult。
+  Future<LyricResult?> _fetchLyricFromPlugins(Song song) async {
+    final sourceId = song.source;
+    if (sourceId == null) return null;
+
+    // v2/v3 Provider: tracks.lyrics（兼容环境自身的歌词实现）。
+    try {
+      final raw = await _invokeV2ProviderForSource(sourceId, 'tracks.lyrics', [
+        V2SongAdapter.buildLyricTrackRef(song, sourceId: sourceId),
+      ]);
+      final result = V2SongAdapter.parseLyrics(raw);
+      if (result != null && _hasLyric(result)) return result;
+    } catch (e) {
+      print('[MusicSourceManager] 插件 lyrics 失败: $sourceId, $e');
+    }
+
+    // 旧插件（LX 音源）自带的歌词实现。
     final host = _findPluginForSource(sourceId);
     if (host != null) {
       final pluginSourceId = _getSourceIdForHost(host, sourceId);
@@ -1379,59 +1796,32 @@ class MusicSourceManager {
         final musicInfo = _buildPluginMusicInfo(song, sourceId);
         try {
           final result = await host.getLyricResult(pluginSourceId, musicInfo);
-          if (_hasWordLyric(result)) return result;
-          if (_hasLyric(result)) {
-            // 对于所有源，如果有逐字歌词的可能，继续尝试内建源
-            // 只有 TX 源需要特殊处理 numeric ID
-            pluginFallback = result;
-          }
+          if (_hasLyric(result)) return result;
         } catch (e) {
           print('[MusicSourceManager] getLyricResult: plugin error: $e');
         }
       }
     }
 
-    // 1. 内建源（可能有 crlyric 逐字歌词）
-    if (builtIn != null) {
-      try {
-        final result = await builtIn.getLyricResult(song.id);
-        if (_hasWordLyric(result)) return result;
-        if (_hasLyric(result)) builtInFallback = result;
+    return null;
+  }
 
-        // tx 单独处理 numeric ID
-        if (sourceId == 'tx' && song.lyricUrl?.trim().isNotEmpty == true) {
-          final numericResult = await builtIn.getLyricResult(
-            'tx_${song.lyricUrl}',
-          );
-          if (_hasWordLyric(numericResult)) return numericResult;
-          if (builtInFallback == null && _hasLyric(numericResult)) {
-            builtInFallback = numericResult;
-          }
-        }
-      } catch (e) {
-        print(
-          '[MusicSourceManager] getLyricResult: $sourceId built-in error: $e',
-        );
-      }
+  Future<LyricResult?> _ignoreLyricError(
+    Future<LyricResult?> future,
+    String sourceId,
+    String label,
+  ) async {
+    try {
+      return await future;
+    } catch (e) {
+      print('[MusicSourceManager] $label 歌词失败: $sourceId, $e');
+      return null;
     }
-
-    // 2. 原生 fallback
-    if (pluginFallback != null) return pluginFallback;
-    if (builtInFallback != null) return builtInFallback;
-
-    // 3. 纯文本回退
-    final rawLyric = await getLyric(song);
-    if (rawLyric == null || rawLyric.isEmpty) return null;
-    return LyricResult(lrc: rawLyric);
   }
 
   bool _hasLyric(LyricResult? result) {
     return (result?.lrc?.trim().isNotEmpty ?? false) ||
         (result?.crlyric?.trim().isNotEmpty ?? false);
-  }
-
-  bool _hasWordLyric(LyricResult? result) {
-    return result?.crlyric?.trim().isNotEmpty ?? false;
   }
 
   /// Promotes a Kuwo search thumbnail to its original-artwork CDN variant.
@@ -1454,7 +1844,6 @@ class MusicSourceManager {
   Future<String?> getPic(
     Song song, {
     Set<String> excludedUrls = const <String>{},
-    bool preferBuiltIn = false,
     bool bypassCache = false,
   }) async {
     final sourceId = song.source;
@@ -1471,38 +1860,77 @@ class MusicSourceManager {
 
     String? result;
 
-    Future<String?> resolveBuiltIn() async {
-      final builtIn = _builtInSources[sourceId];
-      if (builtIn == null) return null;
+    // v2 对齐 CeruMusic：优先向插件要「新鲜」封面链接。
+    // 1) artwork.get action（歌曲封面，返回纯字符串 URL）
+    final musicInfo = _buildPluginMusicInfo(song, sourceId);
+    String? v2Cover;
+    for (final v2Host in _v2.hostsFor(sourceId)) {
+      if (!v2Host.supportedSources.contains(sourceId)) continue;
+      if (!v2Host.actions.contains('artwork.get')) continue;
       try {
-        final cover = await builtIn.getCoverUrl(song.id);
-        if (cover != null &&
-            cover.isNotEmpty &&
-            !excludedUrls.contains(cover)) {
-          _coverCache[cacheKey] = _CacheEntry(cover, _searchResultsTTL);
-          return cover;
+        final raw = await v2Host.invokeAction('artwork.get', {
+          'source': sourceId,
+          'song': musicInfo,
+        });
+        final cover = V2SongAdapter.parseArtwork(raw);
+        if (cover != null && cover.isNotEmpty) {
+          v2Cover = cover;
+          break;
         }
-      } catch (_) {}
-      return null;
-    }
-
-    // Built-in search results and an imported LX plugin may share the `kw`
-    // source ID, but their song IDs are not interchangeable. Use Kuwo's own
-    // cover resolver first for built-in Kuwo playback.
-    if (preferBuiltIn || sourceId == 'kw') {
-      final existingKuwoCover = getHighResolutionCoverUrl(song);
-      if (existingKuwoCover != null &&
-          !excludedUrls.contains(existingKuwoCover)) {
-        _coverCache[cacheKey] = _CacheEntry(
-          existingKuwoCover,
-          _searchResultsTTL,
-        );
-        return existingKuwoCover;
+      } catch (e) {
+        print('[MusicSourceManager] v2 artwork.get 失败: $sourceId, $e');
       }
-      final cover = await resolveBuiltIn();
-      if (cover != null) return cover;
+    }
+    if (v2Cover != null && v2Cover.isNotEmpty && !excludedUrls.contains(v2Cover)) {
+      _coverCache[cacheKey] = _CacheEntry(v2Cover, _searchResultsTTL);
+      return v2Cover;
     }
 
+    // 2) tracks.artwork provider（v2 标准协议：直接向插件要封面）
+    //    澜音/洛雪兼容环境提供的是 artwork.get action，官方 ceru.* 插件
+    //    则提供 tracks.artwork provider，两条路都要走。
+    final trackRef = V2SongAdapter.buildTrackRef(song, sourceId: sourceId);
+    try {
+      final raw = await _invokeV2ProviderForSource(sourceId, 'tracks.artwork', [
+        trackRef,
+      ]);
+      final artwork = V2SongAdapter.parseArtwork(raw);
+      if (artwork != null &&
+          artwork.isNotEmpty &&
+          !excludedUrls.contains(artwork)) {
+        _coverCache[cacheKey] = _CacheEntry(artwork, _searchResultsTTL);
+        return artwork;
+      }
+    } catch (e) {
+      print('[MusicSourceManager] tracks.artwork 失败: $sourceId, $e');
+    }
+
+    // 3) tracks.artworkHires provider（把宿主已有 URL 升级为大图）
+    final existing = song.coverUrl?.trim() ?? '';
+    if (existing.isNotEmpty) {
+      try {
+        final raw = await _invokeV2ProviderForSource(
+          sourceId,
+          'tracks.artworkHires',
+          [
+            trackRef,
+            {'song': _buildPluginMusicInfo(song, sourceId),
+             'artworkUrl': existing, 'targetSize': 800},
+          ],
+        );
+        final hires = V2SongAdapter.parseArtwork(raw);
+        if (hires != null &&
+            hires.isNotEmpty &&
+            !excludedUrls.contains(hires)) {
+          _coverCache[cacheKey] = _CacheEntry(hires, _searchResultsTTL);
+          return hires;
+        }
+      } catch (e) {
+        print('[MusicSourceManager] artworkHires 失败: $sourceId, $e');
+      }
+    }
+
+    // 旧版 LX 插件封面
     final host = _findPluginForSource(sourceId);
     if (host != null) {
       final pluginSourceId = _getSourceIdForHost(host, sourceId);
@@ -1520,9 +1948,10 @@ class MusicSourceManager {
       }
     }
 
-    if (!preferBuiltIn && sourceId != 'kw') {
-      final cover = await resolveBuiltIn();
-      if (cover != null) return cover;
+    // 最后退回歌曲自带的 coverUrl
+    if (existing.isNotEmpty && !excludedUrls.contains(existing)) {
+      _coverCache[cacheKey] = _CacheEntry(existing, _searchResultsTTL);
+      return existing;
     }
 
     _coverCache[cacheKey] = _CacheEntry(null, _searchResultsTTL);
@@ -1531,93 +1960,45 @@ class MusicSourceManager {
 
   Future<List<Playlist>> getHotPlaylists({String sourceId = 'wy'}) async {
     final cached = _hotPlaylistsCache[sourceId];
-    if (cached != null && cached.isValid) {
-      print('[MusicSourceManager] 热门歌单缓存命中: $sourceId');
-      return cached.data;
-    }
+    if (cached != null && cached.isValid) return cached.data;
 
-    final builtIn = _builtInSources[sourceId];
-    if (builtIn != null) {
-      try {
-        final hot = await builtIn.getHotPlaylists();
-        if (hot.isNotEmpty) {
-          _hotPlaylistsCache[sourceId] = _CacheEntry(hot, _hotPlaylistsTTL);
-          return hot;
-        }
-      } catch (e) {
-        print('[MusicSourceManager] getHotPlaylists failed for $sourceId: $e');
-      }
-
-      try {
-        final categoryHot = await builtIn.getCategoryPlaylists(
-          sortId: 'hot',
-          tagId: '',
-          page: 1,
-          limit: 30,
-        );
-        if (categoryHot.isNotEmpty) {
-          _hotPlaylistsCache[sourceId] = _CacheEntry(
-            categoryHot,
-            _hotPlaylistsTTL,
-          );
-          return categoryHot;
-        }
-      } catch (e) {
-        print('[MusicSourceManager] 热门歌单分类兜底失败 source=$sourceId: $e');
-      }
-
-      try {
-        final tags = await builtIn.getHotPlaylistTags();
-        for (final tag in tags.take(3)) {
-          final tagged = await builtIn.getCategoryPlaylists(
-            sortId: 'hot',
-            tagId: tag.id,
-            page: 1,
-            limit: 30,
-          );
-          if (tagged.isNotEmpty) {
-            _hotPlaylistsCache[sourceId] = _CacheEntry(
-              tagged,
-              _hotPlaylistsTTL,
-            );
-            return tagged;
-          }
-        }
-      } catch (e) {
-        print('[MusicSourceManager] 热门歌单标签兜底失败 source=$sourceId: $e');
+    // CeruMusic: playlists.list with a 'hot' category ResourceRef + page cursor.
+    final ref = <String, dynamic>{
+      'providerId': sourceId,
+      'kind': 'playlist-category',
+      'id': 'hot',
+      'data': <String, dynamic>{'sortId': 'hot', 'limit': 30},
+    };
+    final map = await _invokeV2ListMap(sourceId, 'playlists.list', [ref, '1']);
+    if (map != null) {
+      final playlists = V2SongAdapter.parsePlaylists(map, sourceId);
+      if (playlists.isNotEmpty) {
+        _hotPlaylistsCache[sourceId] = _CacheEntry(playlists, _hotPlaylistsTTL);
+        return playlists;
       }
     }
-    return [];
+    return const [];
   }
 
   Future<List<PlaylistTagGroup>> getPlaylistTags({
     String sourceId = 'wy',
   }) async {
-    final builtIn = _builtInSources[sourceId];
-    if (builtIn != null) {
-      try {
-        return await builtIn.getPlaylistTags();
-      } catch (e) {
-        print('[MusicSourceManager] getPlaylistTags failed for $sourceId: $e');
-        return [];
-      }
+    // CeruMusic: playlists.categories (no args).
+    final map = await _invokeV2ProviderMap(sourceId, 'playlists.categories', []);
+    if (map != null) {
+      final groups = V2SongAdapter.parseCategories(map, sourceId);
+      if (groups.isNotEmpty) return groups;
     }
-    return [];
+    return const [];
   }
 
   Future<List<PlaylistTag>> getHotPlaylistTags({String sourceId = 'wy'}) async {
-    final builtIn = _builtInSources[sourceId];
-    if (builtIn != null) {
-      try {
-        return await builtIn.getHotPlaylistTags();
-      } catch (e) {
-        print(
-          '[MusicSourceManager] getHotPlaylistTags failed for $sourceId: $e',
-        );
-        return [];
-      }
+    final map = await _invokeV2ProviderMap(sourceId, 'playlists.categories', []);
+    if (map != null) {
+      final tags = V2SongAdapter.parseHotCategories(map, sourceId);
+      if (tags.isNotEmpty) return tags;
     }
-    return [];
+    return const [];
   }
 
   Future<List<Playlist>> getCategoryPlaylists({
@@ -1627,144 +2008,149 @@ class MusicSourceManager {
     required int limit,
     String sourceId = 'wy',
   }) async {
-    final builtIn = _builtInSources[sourceId];
-    if (builtIn != null) {
-      try {
-        final playlists = await builtIn.getCategoryPlaylists(
-          sortId: sortId,
-          tagId: tagId,
-          page: page,
-          limit: limit,
-        );
-        if (playlists.isNotEmpty) return playlists;
-      } catch (e) {
-        print(
-          '[MusicSourceManager] getCategoryPlaylists failed for $sourceId: $e',
-        );
-      }
-
-      if (page == 1 && tagId.isEmpty && sortId == 'hot') {
-        try {
-          final hot = await builtIn.getHotPlaylists();
-          if (hot.isNotEmpty) return hot.take(limit).toList();
-        } catch (e) {
-          print('[MusicSourceManager] 分类热门歌单直接兜底失败 source=$sourceId: $e');
-        }
-
-        try {
-          final tags = await builtIn.getHotPlaylistTags();
-          for (final tag in tags.take(3)) {
-            final tagged = await builtIn.getCategoryPlaylists(
-              sortId: sortId,
-              tagId: tag.id,
-              page: page,
-              limit: limit,
-            );
-            if (tagged.isNotEmpty) return tagged;
-          }
-        } catch (e) {
-          print('[MusicSourceManager] 分类热门歌单标签兜底失败 source=$sourceId: $e');
-        }
-      }
+    // CeruMusic: playlists.list with ResourceRef {kind:'playlist-category', id:tagId||'hot'}.
+    final ref = <String, dynamic>{
+      'providerId': sourceId,
+      'kind': 'playlist-category',
+      'id': tagId.isEmpty ? 'hot' : tagId,
+      'data': <String, dynamic>{'sortId': sortId, 'limit': limit},
+    };
+    final map = await _invokeV2ListMap(
+      sourceId,
+      'playlists.list',
+      [ref, page.toString()],
+    );
+    if (map != null) {
+      final parsed = V2SongAdapter.parsePlaylists(map, sourceId);
+      if (parsed.isNotEmpty) return parsed;
     }
-    return [];
+    return const [];
   }
 
   Future<List<Leaderboard>> getLeaderboards({String sourceId = 'wy'}) async {
-    final builtIn = _builtInSources[sourceId];
-    if (builtIn != null) {
-      try {
-        return await builtIn.getLeaderboards();
-      } catch (e) {
-        print('[MusicSourceManager] getLeaderboards failed for $sourceId: $e');
-        return [];
-      }
+    // CeruMusic: charts.list (no args).
+    final map = await _invokeV2ListMap(sourceId, 'charts.list', []);
+    if (map != null) {
+      final boards = V2SongAdapter.parseCharts(map, sourceId);
+      if (boards.isNotEmpty) return boards;
     }
-    return [];
+    return const [];
   }
 
   Future<Playlist?> getPlaylistDetail(
     String playlistId, {
     String sourceId = 'wy',
+    String? ownerId,
   }) async {
     final cached = _playlistDetailCache[playlistId];
-    if (cached != null && cached.isValid) {
-      print('[MusicSourceManager] 歌单详情缓存命中: $playlistId');
-      return cached.data;
-    }
+    if (cached != null && cached.isValid) return cached.data;
 
     String actualSourceId = sourceId;
-
-    if (playlistId.startsWith('wy_')) {
-      actualSourceId = 'wy';
-    } else if (playlistId.startsWith('kg_')) {
-      actualSourceId = 'kg';
-    } else if (playlistId.startsWith('kw_')) {
-      actualSourceId = 'kw';
-    } else if (playlistId.startsWith('tx_')) {
-      actualSourceId = 'tx';
-    } else if (playlistId.startsWith('mg_')) {
-      actualSourceId = 'mg';
-    }
-
-    print(
-      '[MusicSourceManager] getPlaylistDetail: playlistId=$playlistId, sourceId=$sourceId, actualSourceId=$actualSourceId',
-    );
-
-    Playlist? result;
-    final builtIn = _builtInSources[actualSourceId];
-    if (builtIn != null) {
-      try {
-        result = await builtIn.getPlaylistDetail(playlistId);
-        if (result != null && result.songs.isNotEmpty) {
-          print(
-            '[MusicSourceManager] getPlaylistDetail success: ${result.songs.length} songs',
-          );
-          _playlistDetailCache[playlistId] = _CacheEntry(
-            result,
-            _playlistDetailTTL,
-          );
-          return result;
-        }
-
-        if (actualSourceId != 'wy') {
-          final boardResult = await builtIn.getLeaderboardDetail(playlistId);
-          if (boardResult != null && boardResult.songs.isNotEmpty) {
-            print(
-              '[MusicSourceManager] getPlaylistDetail fallback leaderboard success: ${boardResult.songs.length} songs',
-            );
-            _playlistDetailCache[playlistId] = _CacheEntry(
-              boardResult,
-              _playlistDetailTTL,
-            );
-            return boardResult;
-          }
-        }
-
-        if (result != null) {
-          print(
-            '[MusicSourceManager] getPlaylistDetail returned empty playlist for $actualSourceId',
-          );
-          _playlistDetailCache[playlistId] = _CacheEntry(
-            result,
-            _playlistDetailTTL,
-          );
-          return result;
-        } else {
-          print(
-            '[MusicSourceManager] getPlaylistDetail returned null for $actualSourceId',
-          );
-        }
-        return null;
-      } catch (e) {
-        print(
-          '[MusicSourceManager] getPlaylistDetail failed for $actualSourceId: $e',
-        );
-        return null;
+    // 歌单 id 形如 `<sourceId>_xxx`，第三方插件（如 bili）的 id 也要识别，
+    // 不能只看预定义短 ID，否则详情请求会被错误路由到默认音源。
+    final prefixes = <String>{
+      'wy',
+      'kg',
+      'kw',
+      'tx',
+      'mg',
+      'qs',
+      ...getPluginSupportedSources().map((source) => source.id),
+    }.toList()..sort((a, b) => b.length.compareTo(a.length));
+    for (final prefix in prefixes) {
+      if (playlistId.startsWith('${prefix}_')) {
+        actualSourceId = prefix;
+        break;
       }
     }
-    print('[MusicSourceManager] no built-in source found for $actualSourceId');
+    final rawId = playlistId.contains('_')
+        ? playlistId.substring(playlistId.indexOf('_') + 1)
+        : playlistId;
+
+    // CeruMusic: playlists.get with {kind:'playlist', id} + cursor.
+    final ref = <String, dynamic>{
+      'providerId': actualSourceId,
+      'kind': 'playlist',
+      'id': rawId,
+    };
+    final map = await _invokeV2ProviderMap(
+      actualSourceId,
+      'playlists.get',
+      [ref, '1'],
+      ownerId: ownerId,
+    );
+    if (map != null) {
+      final songs = V2SongAdapter.parseTrackItems(jsonEncode(map), actualSourceId);
+      final info = map['playlist'];
+      if (songs.isNotEmpty && info is Map) {
+        final name = map['name']?.toString() ?? '';
+        final result = Playlist(
+          id: playlistId,
+          title: name.isNotEmpty ? name : (info['name']?.toString() ?? ''),
+          description: info['description']?.toString() ?? '',
+          coverUrl: V2SongAdapter.normalizeArtworkUrl(
+            info['artworkUrl']?.toString(),
+          ),
+          songCount: (info['trackCount'] as num?)?.toInt() ?? songs.length,
+          songs: songs,
+          author: info['author']?.toString(),
+          source: actualSourceId,
+        );
+        _playlistDetailCache[playlistId] = _CacheEntry(result, _playlistDetailTTL);
+        return result;
+      }
+    }
+
+    // 排行榜的 id 不是歌单 id（只有网易云的榜单 id 恰好也是歌单 id），
+    // playlists.get 取不到时改走 charts.getTracks，
+    // 否则酷狗/酷我/QQ/咪咕的榜单点进去都是「歌单未找到」。
+    final chart = await getLeaderboardDetail(
+      playlistId,
+      sourceId: actualSourceId,
+    );
+    if (chart != null) {
+      _playlistDetailCache[playlistId] = _CacheEntry(chart, _playlistDetailTTL);
+      return chart;
+    }
     return null;
+  }
+
+  /// 歌单歌曲数补全。
+  ///
+  /// 酷狗、咪咕的「歌单广场 / 分类」列表接口本身不返回歌曲数（酷狗恒为 0，
+  /// 咪咕干脆没这个字段），插件拿不到 → 歌单卡片只能显示「0 首歌曲」。
+  /// 这里在卡片真的需要时，向插件的 `playlists.get` 要一次详情，
+  /// 响应里的 `totalEstimate` 就是准确的歌曲总数。
+  Future<int?> getPlaylistSongCount(
+    String playlistId, {
+    String sourceId = 'wy',
+  }) {
+    final key = '$sourceId|$playlistId';
+    return _playlistCountRequests.putIfAbsent(key, () async {
+      final rawId = playlistId.startsWith('${sourceId}_')
+          ? playlistId.substring(sourceId.length + 1)
+          : (playlistId.contains('_')
+              ? playlistId.substring(playlistId.indexOf('_') + 1)
+              : playlistId);
+      final map = await _invokeV2ProviderMap(sourceId, 'playlists.get', [
+        <String, dynamic>{
+          'providerId': sourceId,
+          'kind': 'playlist',
+          'id': rawId,
+        },
+        '1',
+      ]);
+      if (map == null) return null;
+      final total = (map['totalEstimate'] as num?)?.toInt();
+      if (total != null && total > 0) return total;
+      final info = map['playlist'];
+      if (info is Map) {
+        final count = (info['trackCount'] as num?)?.toInt();
+        if (count != null && count > 0) return count;
+      }
+      final songs = V2SongAdapter.parseTrackItems(jsonEncode(map), sourceId);
+      return songs.isEmpty ? null : songs.length;
+    });
   }
 
   Future<Playlist?> getLeaderboardDetail(
@@ -1772,94 +2158,105 @@ class MusicSourceManager {
     int page = 1,
     String sourceId = 'wy',
   }) async {
-    final builtIn = _builtInSources[sourceId];
-    if (builtIn != null) {
-      try {
-        return await builtIn.getLeaderboardDetail(boardId, page: page);
-      } catch (e) {
-        print(
-          '[MusicSourceManager] getLeaderboardDetail failed for $sourceId: $e',
+    final rawBoardId = boardId.startsWith('${sourceId}_')
+        ? boardId.substring(sourceId.length + 1)
+        : boardId;
+
+    // CeruMusic: charts.getTracks with {kind:'chart', id} + cursor.
+    final ref = <String, dynamic>{
+      'providerId': sourceId,
+      'kind': 'chart',
+      'id': rawBoardId,
+    };
+    final map = await _invokeV2ProviderMap(
+      sourceId,
+      'charts.getTracks',
+      [ref, page.toString()],
+    );
+    if (map != null) {
+      final songs = V2SongAdapter.parseTrackItems(jsonEncode(map), sourceId);
+      if (songs.isNotEmpty) {
+        final rawName = map['name']?.toString() ?? '';
+        // charts.getTracks 不返回榜单名（只有 items/nextCursor/totalEstimate），
+        // 这里回查一次 charts.list 把榜单名补上，否则详情页标题会变成裸 id。
+        final title = rawName.isNotEmpty
+            ? rawName
+            : (await _chartTitle(rawBoardId, sourceId) ?? rawBoardId);
+        return Playlist(
+          id: boardId,
+          title: title,
+          description: '',
+          songCount: songs.length,
+          songs: songs,
+          source: sourceId,
         );
-        return null;
       }
     }
     return null;
   }
 
-  List<SourceInfo> getDiscoverSupportedSources() {
-    final sources = <SourceInfo>[];
-    final seenIds = <String>{};
+  /// 榜单 id → 榜单名。
+  final Map<String, String> _chartTitleCache = {};
 
-    for (final entry in _builtInSources.entries) {
-      if (!seenIds.contains(entry.key)) {
-        sources.add(
-          SourceInfo(
-            id: entry.key,
-            name: _sourceIdToName[entry.key] ?? entry.key,
-          ),
-        );
-        seenIds.add(entry.key);
-      }
+  Future<String?> _chartTitle(String boardId, String sourceId) async {
+    final key = '$sourceId|$boardId';
+    final cached = _chartTitleCache[key];
+    if (cached != null) return cached;
+    final map = await _invokeV2ProviderMap(sourceId, 'charts.list', []);
+    if (map == null) return null;
+    for (final board in V2SongAdapter.parseCharts(map, sourceId)) {
+      final rawId = board.id.startsWith('${sourceId}_')
+          ? board.id.substring(sourceId.length + 1)
+          : board.id;
+      _chartTitleCache['$sourceId|$rawId'] = board.name;
     }
-
-    return sources;
+    return _chartTitleCache[key];
   }
 
-  /// 搜索歌单：通过各内置源的 searchPlaylist API 获取真实的歌单搜索结果。
-  ///
-  /// 聚合模式（sourceId == 'all'）会并发请求所有内置源，去重后返回；
-  /// 指定源时只请求对应源。
+  /// 搜索歌单：走 v2/v3 插件的 playlists.search provider。
+  /// 聚合模式（sourceId == 'all'）请求所有支持该能力的 source，去重返回。
   Future<List<Playlist>> searchPlaylists(
     String query, {
     String sourceId = 'all',
     int limit = 30,
   }) async {
-    if (query.isEmpty) return [];
+    if (query.isEmpty) return const [];
 
+    final sources = sourceId == 'all'
+        ? <String>{
+            ..._v2.hosts
+                .expand((h) => h.supportedSources)
+                .map(V2PluginHost.canonicalSourceId),
+            ..._v3.hosts.values
+                .expand((h) => h.supportedSources)
+                .map(V2PluginHost.canonicalSourceId),
+          }
+        : <String>{sourceId};
     final results = <Playlist>[];
     final seenIds = <String>{};
 
-    void addUnique(Playlist playlist) {
-      if (!seenIds.contains(playlist.id)) {
-        seenIds.add(playlist.id);
-        results.add(playlist);
-      }
-    }
-
-    if (sourceId == 'all') {
-      // 并发搜索所有内置源
-      final futures = _builtInSources.entries.map((entry) async {
-        try {
-          final playlists = await entry.value
-              .searchPlaylists(query, limit: limit)
-              .timeout(_perSourceTimeout);
-          return playlists;
-        } catch (_) {
-          return <Playlist>[];
+    for (final source in sources) {
+      final map = await _invokeV2ProviderMap(source, 'playlists.search', [
+        {
+          'query': query,
+          'kinds': ['playlist'],
+          'filters': <String, dynamic>{},
+          'limit': limit,
         }
-      });
-      final allResults = await Future.wait(futures);
-      for (final sourceResults in allResults) {
-        for (final p in sourceResults) {
-          addUnique(p);
+      ]);
+      if (map == null) continue;
+      for (final playlist in V2SongAdapter.parsePlaylists(map, source)) {
+        if (!seenIds.contains(playlist.id)) {
+          seenIds.add(playlist.id);
+          results.add(playlist);
         }
       }
-    } else {
-      // 搜索指定源
-      final effectiveSourceId = _canonicalSourceId(sourceId);
-      final builtIn = _builtInSources[effectiveSourceId];
-      if (builtIn != null) {
-        try {
-          final playlists = await builtIn
-              .searchPlaylists(query, limit: limit)
-              .timeout(_perSourceTimeout);
-          for (final p in playlists) {
-            addUnique(p);
-          }
-        } catch (_) {}
-      }
     }
-
     return results.take(limit).toList();
+  }
+
+  List<SourceInfo> getDiscoverSupportedSources() {
+    // 内置源已移除；发现页音源完全由插件（v2/v1）声明。
+    return getPluginSupportedSources();
   }
 }

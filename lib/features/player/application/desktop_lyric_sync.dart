@@ -409,6 +409,7 @@ final desktopLyricSyncProvider =
         unawaited(controller.pushPlayState(force: true));
       });
 
-      ref.onDispose(controller.dispose);
+      // StateNotifierProvider 在 provider 销毁时会自动 dispose notifier，
+      // 这里不能再手动 dispose，否则会在 debug 下抛 "after dispose" 断言。
       return controller;
     });

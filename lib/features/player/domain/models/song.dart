@@ -22,6 +22,10 @@ class Song {
   final Map<String, String>? sourceHeaders;
   final String? sourceQuality;
 
+  /// v2 插件体系下的资源引用（TrackRef 序列化结果）。
+  /// 记录 providerId/pluginId/scope，防止 A 插件的资源被 B 插件解析。
+  final Map<String, dynamic>? pluginResource;
+
   const Song({
     required this.id,
     required this.title,
@@ -45,6 +49,7 @@ class Song {
     this.lx,
     this.sourceHeaders,
     this.sourceQuality,
+    this.pluginResource,
   });
 
   bool get isLocal => source == 'local';
@@ -79,6 +84,7 @@ class Song {
     Map<String, dynamic>? lx,
     Map<String, String>? sourceHeaders,
     String? sourceQuality,
+    Map<String, dynamic>? pluginResource,
     bool clearSourceUrl = false,
     bool clearSourceHeaders = false,
     bool clearSourceQuality = false,
@@ -110,6 +116,7 @@ class Song {
       sourceQuality: clearSourceQuality
           ? null
           : sourceQuality ?? this.sourceQuality,
+      pluginResource: pluginResource ?? this.pluginResource,
     );
   }
 
@@ -171,6 +178,7 @@ class Song {
       'lx': _sanitizeLx(lx),
       'sourceHeaders': sourceHeaders,
       'sourceQuality': sourceQuality,
+      'pluginResource': pluginResource,
     };
   }
 
@@ -204,6 +212,9 @@ class Song {
             )
           : null,
       sourceQuality: json['sourceQuality']?.toString(),
+      pluginResource: json['pluginResource'] is Map
+          ? Map<String, dynamic>.from(json['pluginResource'])
+          : null,
     );
   }
 }

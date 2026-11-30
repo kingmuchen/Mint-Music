@@ -133,9 +133,15 @@ final appRouter = GoRouter(
       path: AppRoutes.playlistDetail,
       pageBuilder: (context, state) {
         final playlistId = state.pathParameters['id'] ?? '';
+        final extra = state.extra is Map
+            ? Map<String, dynamic>.from(state.extra as Map)
+            : <String, dynamic>{};
         return CustomTransitionPage(
           key: state.pageKey,
-          child: PlaylistDetailPage(playlistId: playlistId),
+          child: PlaylistDetailPage(
+            playlistId: playlistId,
+            pluginId: extra['pluginId']?.toString(),
+          ),
           transitionDuration: const Duration(milliseconds: 220),
           reverseTransitionDuration: const Duration(milliseconds: 180),
           transitionsBuilder: (context, animation, secondaryAnimation, child) {

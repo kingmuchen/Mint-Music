@@ -647,8 +647,9 @@ class _TagEditorPageState extends ConsumerState<TagEditorPage>
         });
       }
 
-      final source = ref.read(musicSourceProvider);
-      final lyric = await source.getLyric(result.id);
+      // 内置源已移除：歌词改走统一入口（v2 插件 / LX 插件）。
+      final manager = ref.read(musicSourceManagerProvider);
+      final lyric = await manager.getLyric(result);
       if (lyric != null && lyric.isNotEmpty) {
         _lrcController.text = lyric;
       }

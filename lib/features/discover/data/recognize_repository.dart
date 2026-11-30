@@ -1,193 +1,127 @@
 import 'dart:convert';
-import 'dart:math';
+
 import 'package:flutter/foundation.dart';
-import 'package:uuid/uuid.dart';
-import '../../../core/network/music_api_service.dart';
+
+import '../../plugin/application/music_source_manager.dart';
 import '../domain/models/recognize_result.dart';
 
+/// 听歌识曲仓库。
+///
+/// 与 CeruMusic 的分工一致：宿主只负责本地生成音频指纹，平台 API、
+/// 签名与歌曲详情都由插件的 `recognize` action 返回，宿主不再直连网易云。
 class RecognizeRepository {
-  final MusicApiService _api;
-  final Uuid _uuid = const Uuid();
+  final MusicSourceManager _manager;
 
-  RecognizeRepository() : _api = MusicApiService();
+  RecognizeRepository(this._manager);
 
-  /// 对标 CeruMusic wy/recognize.js: 参数通过 URL query string 传递，POST 请求
   Future<List<RecognizeResult>> recognize(
     String fingerprint,
-    double duration,
-  ) async {
-    final sessionId = _uuid.v4();
+    double duration, {
+    String sourceId = 'wy',
+  }) async {
+    final raw = await _manager.recognizeWithPlugin(
+      sourceId,
+      fingerprint: fingerprint,
+      duration: duration,
+    );
+    final items = _extractItems(_decode(raw));
+    final results = <RecognizeResult>[];
 
-    // 对标 CeruMusic: new URLSearchParams({...}) - 使用 URI 编码确保特殊字符正确传递
-    final params = {
-      'sessionId': sessionId,
-      'algorithmCode': 'shazam_v2',
-      'duration': duration.floor().toString(),
-      'rawdata': fingerprint,
-      'times': '1',
-      'decrypt': '1',
+    for (final item in items) {
+      if (item is! Map) continue;
+      final result = RecognizeResult.fromJson(
+        _normalize(Map<String, dynamic>.from(item), sourceId),
+      );
+      if (result.name.isNotEmpty || result.songmid.isNotEmpty) {
+        results.add(result);
+      }
+    }
+
+    debugPrint('[RecognizeRepo] plugin recognize results=${results.length}');
+    return results;
+  }
+
+  Map<String, dynamic> _normalize(Map<String, dynamic> json, String sourceId) {
+    final album = json['album'] is Map
+        ? Map<String, dynamic>.from(json['album'] as Map)
+        : <String, dynamic>{};
+    final duration = json['duration'];
+
+    return <String, dynamic>{
+      'songmid': json['songmid']?.toString() ??
+          json['id']?.toString() ??
+          json['songId']?.toString() ??
+          '',
+      'name': json['name']?.toString() ?? json['songName']?.toString() ?? '',
+      'singer': json['singer']?.toString() ?? _artistName(json['artist'] ?? json['artists']),
+      'albumName': json['albumName']?.toString() ?? album['name']?.toString() ?? '',
+      'albumId': json['albumId']?.toString() ?? album['id']?.toString() ?? '',
+      'source': json['source']?.toString() ?? sourceId,
+      'interval': json['interval']?.toString() ??
+          _formatPlayTime(duration is num ? duration : null),
+      'img': json['img']?.toString() ??
+          json['coverUrl']?.toString() ??
+          album['picUrl']?.toString() ??
+          '',
+      'startTime': json['startTime'] ?? 0,
+      'lrc': json['lrc']?.toString(),
+      'types': json['types'] ?? const <Map<String, String>>[],
     };
-
-    final queryString = params.entries
-        .map(
-          (e) =>
-              '${Uri.encodeQueryComponent(e.key)}=${Uri.encodeQueryComponent(e.value)}',
-        )
-        .join('&');
-
-    final url =
-        'https://interface.music.163.com/api/music/audio/match?$queryString';
-
-    try {
-      // 对标 CeruMusic: httpFetch(url, { method: 'POST' }) - 参数在 URL 上，POST 空 body
-      final response = await _api.post(
-        url,
-        headers: {
-          'User-Agent':
-              'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/60.0.3112.90 Safari/537.36',
-          'origin': 'https://music.163.com',
-          'referer': 'https://music.163.com',
-        },
-      );
-
-      final body = _decodeJson(response.data);
-      debugPrint('[RecognizeRepo] raw response: $body');
-
-      final data = body?['data'];
-      final rawResults = data is Map ? data['result'] : null;
-      if (rawResults is List) {
-        final results = rawResults;
-        final tasks = <Future<RecognizeResult?>>[];
-
-        for (final item in results) {
-          if (item is! Map) continue;
-          tasks.add(_parseResultItem(item));
-        }
-
-        final parsed = await Future.wait(tasks);
-        return parsed.whereType<RecognizeResult>().toList();
-      }
-      return [];
-    } catch (e) {
-      debugPrint('[RecognizeRepo] error: $e');
-      return [];
-    }
   }
 
-  Future<RecognizeResult?> _parseResultItem(Map item) async {
-    try {
-      final rawSong = item['song'];
-      if (rawSong == null) return null;
-
-      final artists = rawSong['artist'] ?? rawSong['artists'] ?? [];
-      final artistName = _formatSingerName(artists, 'name');
-      final album = rawSong['album'] ?? <String, dynamic>{};
-      final startTime = (item['startTime'] as num?)?.toDouble() ?? 0;
-      final rawDuration = (rawSong['duration'] as num?)?.toDouble() ?? 0;
-
-      final detailResult = await _fetchSongDetail(
-        rawSong['id']?.toString() ?? '',
-      );
-      List<Map<String, String>> types = [];
-      if (detailResult != null) {
-        types = _parseQualityTypes(detailResult);
-      }
-
-      return RecognizeResult(
-        songmid: rawSong['id']?.toString() ?? '',
-        name: rawSong['name']?.toString() ?? '',
-        singer: artistName,
-        albumName: album['name']?.toString() ?? '',
-        albumId: album['id']?.toString() ?? '',
-        source: 'wy',
-        interval: _formatPlayTime(rawDuration / 1000),
-        img:
-            album['picUrl']?.toString() ??
-            album['blurPicUrl']?.toString() ??
-            '',
-        startTime: startTime,
-        lrc: null,
-        types: types,
-      );
-    } catch (e) {
-      debugPrint('[RecognizeRepo] parse error: $e');
-      return null;
-    }
-  }
-
-  Future<Map<String, dynamic>?> _fetchSongDetail(String songId) async {
-    if (songId.isEmpty) return null;
-    try {
-      final response = await _api.get(
-        'https://music.163.com/api/song/music/detail/get?songId=$songId',
-        headers: {
-          'User-Agent':
-              'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/60.0.3112.90 Safari/537.36',
-          'origin': 'https://music.163.com',
-        },
-      );
-      final body = _decodeJson(response.data);
-      if (body?['code'] == 200 && body?['data'] is Map) {
-        return Map<String, dynamic>.from(body!['data'] as Map);
-      }
-    } catch (e) {
-      debugPrint('[RecognizeRepo] detail fetch error: $e');
-    }
-    return null;
-  }
-
-  List<Map<String, String>> _parseQualityTypes(Map<String, dynamic> data) {
-    final types = <Map<String, String>>[];
-    void addType(String key, String label) {
-      final size = data[key]?['size'];
-      if (size != null && size is num) {
-        types.add({'type': label, 'size': _sizeFormate(size)});
-      }
-    }
-
-    addType('jm', 'master');
-    addType('db', 'dolby');
-    addType('hr', 'hires');
-    addType('sq', 'flac');
-    addType('h', '320k');
-    addType('m', '128k');
-    if (types.where((t) => t['type'] == '128k').isEmpty) {
-      addType('l', '128k');
-    }
-    return types.reversed.toList();
-  }
-
-  String _formatPlayTime(double time) {
-    final m = time ~/ 60;
-    final s = time % 60;
-    if (m == 0 && s == 0) return '--/--';
-    return '${m.toString().padLeft(2, '0')}:${s.toString().padLeft(2, '0')}';
-  }
-
-  String _sizeFormate(num size) {
-    if (size <= 0) return '0 B';
-    const units = ['B', 'KB', 'MB', 'GB', 'TB'];
-    final number = (log(size.toDouble()) / log(1024)).floor();
-    final value = size / pow(1024, number);
-    return '${value.toStringAsFixed(2)} ${units[number]}';
-  }
-
-  String _formatSingerName(List<dynamic> artists, String key) {
-    return artists
-        .map((a) => a is Map ? a[key]?.toString() ?? '' : '')
-        .join(' / ');
-  }
-
-  Map<String, dynamic>? _decodeJson(dynamic raw) {
-    if (raw is Map) return Map<String, dynamic>.from(raw);
-    if (raw is String) {
+  dynamic _decode(dynamic raw) {
+    if (raw is String && raw.isNotEmpty) {
       try {
-        final decoded = jsonDecode(raw);
-        if (decoded is Map) return Map<String, dynamic>.from(decoded);
+        return jsonDecode(raw);
       } catch (_) {
         return null;
       }
     }
-    return null;
+    return raw;
+  }
+
+  List<dynamic> _extractItems(dynamic decoded) {
+    if (decoded is List) return decoded;
+    if (decoded is! Map) return const <dynamic>[];
+
+    for (final key in const ['data', 'result', 'songs', 'list']) {
+      final value = decoded[key];
+      if (value is List) return value;
+      if (value is Map) {
+        final nested = _extractItems(value);
+        if (nested.isNotEmpty) return nested;
+      }
+    }
+
+    if (decoded.containsKey('songmid') ||
+        decoded.containsKey('name') ||
+        decoded.containsKey('songName')) {
+      return <dynamic>[decoded];
+    }
+    return const <dynamic>[];
+  }
+
+  String _artistName(dynamic value) {
+    if (value == null) return '';
+    if (value is String) return value;
+    if (value is List) {
+      return value
+          .map(_artistName)
+          .where((name) => name.isNotEmpty)
+          .join(' / ');
+    }
+    if (value is Map) {
+      return (value['name'] ?? value['singer'] ?? '').toString();
+    }
+    return value.toString();
+  }
+
+  /// 插件未给 interval 时，用 duration（毫秒）兜底成 mm:ss。
+  String _formatPlayTime(num? milliseconds) {
+    if (milliseconds == null || milliseconds <= 0) return '--/--';
+    final totalSeconds = (milliseconds / 1000).round();
+    final minutes = totalSeconds ~/ 60;
+    final seconds = totalSeconds % 60;
+    return '${minutes.toString().padLeft(2, '0')}:${seconds.toString().padLeft(2, '0')}';
   }
 }

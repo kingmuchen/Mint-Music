@@ -1,5 +1,4 @@
 import 'dart:convert';
-import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../../../core/l10n/app_locale.dart';
@@ -80,32 +79,12 @@ const kQualityDescription = <String, String>{
   'master': '母带级音质，192kHz/24bit',
 };
 
-const kSourceSupportedQualities = <String, List<String>>{
-  'wy': ['128k', '320k', 'flac', 'flac24bit', 'hires', 'atmos'],
-  'tx': ['128k', '320k', 'flac', 'hires', 'atmos', 'master'],
-  'kg': ['128k', '320k', 'flac', 'flac24bit', 'hires'],
-  'kw': ['128k', '320k', 'flac', 'flac24bit', 'hires'],
-  'mg': ['128k', '320k', 'flac', 'flac24bit', 'hires', 'atmos', 'master'],
-};
-
-List<String> getSupportedQualitiesForSource(String sourceName) {
-  final id = kSourceNameToId[sourceName];
-  if (id == null) return ['128k', '320k', 'flac'];
-  return kSourceSupportedQualities[id] ?? ['128k', '320k', 'flac'];
-}
-
 String getQualityDisplayName(String qualityId) {
   return kQualityDisplayName[qualityId] ?? qualityId;
 }
 
 final sourceQualityProvider = StateProvider<Map<String, String>>(
-  (ref) => {
-    '网易云': '320k',
-    'QQ音乐': '320k',
-    '酷狗': '320k',
-    '酷我': '320k',
-    '咪咕': '320k',
-  },
+  (ref) => <String, String>{},
 );
 
 final globalQualityProvider = StateProvider<String>((ref) => '320k');
@@ -153,7 +132,7 @@ final equalizerCustomPresetsProvider =
 // -- lyric display --
 final lyricFontSizeProvider = StateProvider<double>((ref) => 1.0);
 final lyricShowTranslationProvider = StateProvider<bool>((ref) => true);
-final lyricShowRomanProvider = StateProvider<bool>((ref) => true);
+final lyricShowRomanProvider = StateProvider<bool>((ref) => false);
 final lyricEnableBlurProvider = StateProvider<bool>((ref) => true);
 final lyricEnableScaleProvider = StateProvider<bool>((ref) => true);
 final lyricCenterAlignProvider = StateProvider<bool>((ref) => true);
@@ -229,7 +208,7 @@ final fullScreenBackgroundModeProvider =
 
 // -- app version (loaded once) --
 final appVersionProvider = FutureProvider<String>((ref) async {
-  return '1.1.1';
+  return '1.2.0';
 });
 
 class EqPreset {

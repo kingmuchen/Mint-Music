@@ -243,194 +243,176 @@ class _LyricPageState extends ConsumerState<LyricPage> {
                                 final centerAlign = amllEnabled
                                     ? amllCenterAlign
                                     : lyricCenterAlign;
+                                // 切歌时 LyricController 会立即清空歌词。
+                                // 渲染层保持挂载（避免 WebView 卸载闪烁），
+                                // 用占位浮层显示加载/错误/无歌词状态。
+                                // 初始状态（currentSongId 空）但有正在播放的歌曲
+                                // 时显示「加载中」，避免首帧闪现「暂无歌词」。
+                                final String? placeholder;
+                                final lyricNotStarted =
+                                    song != null &&
+                                    lyricState.currentSongId == null;
+                                if (lyricState.isLoading || lyricNotStarted) {
+                                  placeholder = context.tr('加载歌词中...');
+                                } else if (lyricState.error != null &&
+                                    lyricState.lines.isEmpty) {
+                                  placeholder = lyricState.error;
+                                } else if (lyricState.lines.isEmpty) {
+                                  placeholder = context.tr('暂无歌词');
+                                } else {
+                                  placeholder = null;
+                                }
                                 return Stack(
                                   children: [
-                                    if (lyricState.isLoading &&
-                                        lyricState.lines.isEmpty)
-                                      Center(
-                                        child: Text(
-                                          context.tr('加载歌词中...'),
-                                          style: TextStyle(
-                                            fontSize: 18,
-                                            color: activeColor.withValues(
-                                              alpha: 0.5,
-                                            ),
-                                            letterSpacing: 2,
-                                          ),
-                                        ),
-                                      )
-                                    else if (lyricState.error != null &&
-                                        lyricState.lines.isEmpty)
-                                      Center(
-                                        child: Text(
-                                          lyricState.error!,
-                                          style: TextStyle(
-                                            fontSize: 18,
-                                            color: activeColor.withValues(
-                                              alpha: 0.5,
-                                            ),
-                                            letterSpacing: 2,
-                                          ),
-                                        ),
-                                      )
-                                    else if (lyricState.lines.isEmpty)
-                                      Center(
-                                        child: Text(
-                                          context.tr('暂无歌词'),
-                                          style: TextStyle(
-                                            fontSize: 18,
-                                            color: activeColor.withValues(
-                                              alpha: 0.5,
-                                            ),
-                                            letterSpacing: 2,
-                                          ),
-                                        ),
-                                      )
-                                    else
-                                      Stack(
-                                        fit: StackFit.expand,
-                                        children: [
-                                          // Keep the native WebView in one stable
-                                          // platform-view slot. Only the Flutter
-                                          // lyric layer changes visibility when
-                                          // the engine switch is toggled.
-                                          RepaintBoundary(
-                                            child: TickerMode(
-                                              enabled: !_isLeaving,
-                                              child: Visibility(
-                                                // 退出动画期间隐藏 WebView
-                                                // （Offstage 不参与绘制/合成），
-                                                // 滑动阶段平台视图不在变换
-                                                // 子树中，中低端手机也不会
-                                                // 掉帧闪回。
-                                                visible: !_isLeaving,
-                                                maintainState: true,
-                                                maintainAnimation: true,
-                                                child: Consumer(
-                                                  builder: (context, ref, _) {
-                                                    final playback = ref.watch(
-                                                      playbackControllerProvider
-                                                          .select(
-                                                            (state) => (
-                                                              position: state
-                                                                  .position,
-                                                              isPlaying: state
-                                                                  .isPlaying,
-                                                            ),
-                                                          ),
-                                                    );
-                                                    return AmllLyricPlayer(
-                                                      key: _amllKey,
-                                                      lines: lyricState.lines,
-                                                      currentTimeMs: playback
-                                                          .position
-                                                          .inMilliseconds,
-                                                      isPlaying:
-                                                          playback.isPlaying,
-                                                      fontFamily:
-                                                          watchFontFamily,
-                                                      fontSizeRate:
-                                                          watchFontRate,
-                                                      fontWeight:
-                                                          watchFontWeight,
-                                                      showTranslation:
-                                                          showTranslation,
-                                                      showRoman: showRoman,
-                                                      enableBlur: enableBlur,
-                                                      enableScale: enableScale,
-                                                      enableJumpLyric:
-                                                          enableJumpLyric,
-                                                      centerAlign:
-                                                          amllCenterAlign,
-                                                      isVisible: amllEnabled,
-                                                      // 退出动画期间冻结
-                                                      // WebView 的 JS 歌词动画
-                                                      isActive: !_isLeaving,
-                                                      onLineClick:
-                                                          (startTimeMs) {
-                                                            controller.seek(
-                                                              Duration(
-                                                                milliseconds:
-                                                                    startTimeMs,
-                                                              ),
-                                                            );
-                                                          },
-                                                    );
-                                                  },
-                                                ),
-                                              ),
-                                            ),
-                                          ),
-                                          IgnorePointer(
-                                            ignoring: amllEnabled || _isLeaving,
+                                    Stack(
+                                      fit: StackFit.expand,
+                                      children: [
+                                        // Keep the native WebView in one stable
+                                        // platform-view slot. Only the Flutter
+                                        // lyric layer changes visibility when
+                                        // the engine switch is toggled.
+                                        RepaintBoundary(
+                                          child: TickerMode(
+                                            enabled: !_isLeaving,
                                             child: Visibility(
-                                              visible: !amllEnabled,
+                                              // 退出动画期间隐藏 WebView
+                                              // （Offstage 不参与绘制/合成），
+                                              // 滑动阶段平台视图不在变换
+                                              // 子树中，中低端手机也不会
+                                              // 掉帧闪回。
+                                              visible: !_isLeaving,
                                               maintainState: true,
                                               maintainAnimation: true,
-                                              maintainSize: true,
-                                              maintainInteractivity: false,
-                                              child: TickerMode(
-                                                enabled:
-                                                    !amllEnabled && !_isLeaving,
-                                                child: Consumer(
-                                                  builder: (context, ref, _) {
-                                                    final playback = ref.watch(
-                                                      playbackControllerProvider
-                                                          .select(
-                                                            (state) => (
-                                                              position: state
-                                                                  .position,
-                                                              isPlaying: state
-                                                                  .isPlaying,
-                                                            ),
+                                              child: Consumer(
+                                                builder: (context, ref, _) {
+                                                  final playback = ref.watch(
+                                                    playbackControllerProvider
+                                                        .select(
+                                                          (state) => (
+                                                            position:
+                                                                state.position,
+                                                            isPlaying:
+                                                                state.isPlaying,
                                                           ),
-                                                    );
-                                                    return LyricScrollView(
-                                                      lines: lyricState.lines,
-                                                      currentTimeMs: playback
-                                                          .position
-                                                          .inMilliseconds,
-                                                      isPlaying:
-                                                          playback.isPlaying,
-                                                      hasYrc: hasYrc,
-                                                      activeColor: activeColor,
-                                                      inactiveColor:
-                                                          inactiveColor,
-                                                      mainFontSize:
-                                                          baseFontSize,
-                                                      transFontSize:
-                                                          transFontSize,
-                                                      romanFontSize:
-                                                          romanFontSize,
-                                                      fontSizeRate:
-                                                          watchFontRate,
-                                                      enableBlur: enableBlur,
-                                                      enableScale: enableScale,
-                                                      enableJumpLyric:
-                                                          enableJumpLyric,
-                                                      showTranslation:
-                                                          showTranslation,
-                                                      showRoman: showRoman,
-                                                      centerAlign: centerAlign,
-                                                      fontFamily:
-                                                          watchFontFamily,
-                                                      fontWeight:
-                                                          watchFontWeight,
-                                                      onSeek: (startTimeMs) {
-                                                        controller.seek(
-                                                          Duration(
-                                                            milliseconds:
-                                                                startTimeMs,
-                                                          ),
-                                                        );
-                                                      },
-                                                    );
-                                                  },
-                                                ),
+                                                        ),
+                                                  );
+                                                  return AmllLyricPlayer(
+                                                    key: _amllKey,
+                                                    lines: lyricState.lines,
+                                                    currentTimeMs: playback
+                                                        .position
+                                                        .inMilliseconds,
+                                                    isPlaying:
+                                                        playback.isPlaying,
+                                                    fontFamily: watchFontFamily,
+                                                    fontSizeRate: watchFontRate,
+                                                    fontWeight: watchFontWeight,
+                                                    showTranslation:
+                                                        showTranslation,
+                                                    showRoman: showRoman,
+                                                    enableBlur: enableBlur,
+                                                    enableScale: enableScale,
+                                                    enableJumpLyric:
+                                                        enableJumpLyric,
+                                                    centerAlign:
+                                                        amllCenterAlign,
+                                                    isVisible: amllEnabled,
+                                                    // 退出动画期间冻结
+                                                    // WebView 的 JS 歌词动画
+                                                    isActive: !_isLeaving,
+                                                    onLineClick: (startTimeMs) {
+                                                      controller.seek(
+                                                        Duration(
+                                                          milliseconds:
+                                                              startTimeMs,
+                                                        ),
+                                                      );
+                                                    },
+                                                  );
+                                                },
                                               ),
                                             ),
                                           ),
-                                        ],
+                                        ),
+                                        IgnorePointer(
+                                          ignoring: amllEnabled || _isLeaving,
+                                          child: Visibility(
+                                            visible: !amllEnabled,
+                                            maintainState: true,
+                                            maintainAnimation: true,
+                                            maintainSize: true,
+                                            maintainInteractivity: false,
+                                            child: TickerMode(
+                                              enabled:
+                                                  !amllEnabled && !_isLeaving,
+                                              child: Consumer(
+                                                builder: (context, ref, _) {
+                                                  final playback = ref.watch(
+                                                    playbackControllerProvider
+                                                        .select(
+                                                          (state) => (
+                                                            position:
+                                                                state.position,
+                                                            isPlaying:
+                                                                state.isPlaying,
+                                                          ),
+                                                        ),
+                                                  );
+                                                  return LyricScrollView(
+                                                    lines: lyricState.lines,
+                                                    currentTimeMs: playback
+                                                        .position
+                                                        .inMilliseconds,
+                                                    isPlaying:
+                                                        playback.isPlaying,
+                                                    hasYrc: hasYrc,
+                                                    activeColor: activeColor,
+                                                    inactiveColor:
+                                                        inactiveColor,
+                                                    mainFontSize: baseFontSize,
+                                                    transFontSize:
+                                                        transFontSize,
+                                                    romanFontSize:
+                                                        romanFontSize,
+                                                    fontSizeRate: watchFontRate,
+                                                    enableBlur: enableBlur,
+                                                    enableScale: enableScale,
+                                                    enableJumpLyric:
+                                                        enableJumpLyric,
+                                                    showTranslation:
+                                                        showTranslation,
+                                                    showRoman: showRoman,
+                                                    centerAlign: centerAlign,
+                                                    fontFamily: watchFontFamily,
+                                                    fontWeight: watchFontWeight,
+                                                    onSeek: (startTimeMs) {
+                                                      controller.seek(
+                                                        Duration(
+                                                          milliseconds:
+                                                              startTimeMs,
+                                                        ),
+                                                      );
+                                                    },
+                                                  );
+                                                },
+                                              ),
+                                            ),
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                    if (placeholder != null)
+                                      Center(
+                                        child: Text(
+                                          placeholder,
+                                          style: TextStyle(
+                                            fontSize: 18,
+                                            color: activeColor.withValues(
+                                              alpha: 0.5,
+                                            ),
+                                            letterSpacing: 2,
+                                          ),
+                                        ),
                                       ),
                                     // Close button
                                     Positioned(

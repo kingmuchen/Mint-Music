@@ -4,6 +4,9 @@ import '../../../core/l10n/l10n.dart';
 import '../../local/application/local_providers.dart';
 import '../../settings/application/settings_providers.dart';
 import '../../plugin/application/plugin_providers.dart';
+import '../../player/domain/models/lyric_line.dart';
+import '../../player/domain/services/lyric_parser.dart';
+import '../../player/domain/services/ttml_db_service.dart';
 import '../data/download_repository.dart';
 import '../domain/models/download_task.dart';
 
@@ -67,7 +70,31 @@ final downloadRepositoryProvider = Provider<DownloadRepository>((ref) {
   // 设置逐字歌词获取器（下载时获取逐字歌词）
   repo.setLyricResultFetcher((song) async {
     try {
-      return await musicSourceManager.getLyricResult(song);
+      final result = await musicSourceManager.getLyricResult(song);
+      if (ref.read(tagWriteLyricFormatProvider) != 'word-by-word') {
+        return result;
+      }
+
+      // 与在线播放保持一致：QQ / 网易在线播放会并行取 AMLL TTML 逐字歌词，
+      // 下载也必须补上这一路，否则插件只给普通 LRC 时下载后必然退化。
+      final hasWord = hasWordLyric(result?.crlyric) || hasWordLyric(result?.lrc);
+      final source = song.source;
+      if (!hasWord && (source == 'tx' || source == 'wy')) {
+        final cleanId = song.id.replaceAll('wy_', '').replaceAll('tx_', '');
+        final ttml = await ref
+            .read(ttmlDbServiceProvider)
+            .fetchTtmlLyrics(source!, cleanId)
+            .timeout(const Duration(seconds: 4), onTimeout: () => null);
+        if (ttml != null && ttml.any((line) => line.isYrc)) {
+          return LyricResult(
+            lrc: result?.lrc,
+            crlyric: exportEnhancedLrc(ttml),
+            tlyric: result?.tlyric,
+            rlyric: result?.rlyric,
+          );
+        }
+      }
+      return result;
     } catch (e) {
       return null;
     }

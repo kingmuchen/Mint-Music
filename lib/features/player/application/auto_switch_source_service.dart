@@ -16,12 +16,15 @@ class AutoSwitchSourceService {
   final MusicSourceManager _musicSourceManager;
   final void Function(String message, {Color? backgroundColor}) _showMessage;
 
-  static const List<String> _fallbackSources = ['wy', 'tx', 'kg', 'kw', 'mg'];
+  /// 用户配置的候选源；CeruMusic 用 sourceQualityMap 的 keys，空时再用插件
+  /// 声明的 supportedSources。不保留平台硬编码列表。
+  final List<String> Function()? availableSourceIds;
 
   AutoSwitchSourceService({
     required MusicSourceManager musicSourceManager,
     required void Function(String message, {Color? backgroundColor})
     showMessage,
+    this.availableSourceIds,
   }) : _musicSourceManager = musicSourceManager,
        _showMessage = showMessage;
 
@@ -29,7 +32,7 @@ class AutoSwitchSourceService {
   ///
   /// - [originalSong]: 需要换源的歌曲
   /// - [activeSourceIds]: 用户配置的音源 ID 列表（来自 sourceQualityMap 的 keys）
-  ///   如果为空/null，使用默认全部音源
+  ///   如果为空/null，使用插件声明的全部音源
   ///
   /// 返回按匹配度排序的候选歌曲列表
   Future<List<Song>> getCandidateSongs(
@@ -40,7 +43,13 @@ class AutoSwitchSourceService {
 
     var sources = activeSourceIds != null && activeSourceIds.isNotEmpty
         ? List<String>.from(activeSourceIds)
-        : List<String>.from(_fallbackSources);
+        : List<String>.from(availableSourceIds?.call() ?? const <String>[]);
+    if (sources.isEmpty) {
+      sources = _musicSourceManager
+          .getPluginSupportedSources()
+          .map((source) => source.id)
+          .toList();
+    }
 
     // CeruMusic: 移除当前源
     sources = sources.where((s) => s != originalSong.source).toList();

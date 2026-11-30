@@ -27,6 +27,8 @@ final searchTabProvider = StateProvider<SearchTab>((ref) => SearchTab.songs);
 final searchSuggestInputProvider = StateProvider<String>((ref) => '');
 
 final searchSuggestResultsProvider = FutureProvider<List<String>>((ref) async {
+  // v3 兼容环境/插件是异步激活的；抢在初始化前取一次会把空建议缓存下来。
+  await _waitPlugins(ref);
   final input = ref.watch(searchSuggestInputProvider);
   if (input.isEmpty) return [];
 
@@ -35,7 +37,12 @@ final searchSuggestResultsProvider = FutureProvider<List<String>>((ref) async {
   return manager.getSearchSuggestions(input, sourceId: sourceId);
 });
 
+/// 搜索数据同样来自异步激活的插件，首次进入必须等待初始化完成，
+/// 否则会缓存空结果，出现「搜索一直无结果、重新搜索才正常」。
+Future<void> _waitPlugins(Ref ref) => ref.watch(pluginInitializedProvider.future);
+
 final searchResultsProvider = FutureProvider<List<Song>>((ref) async {
+  await _waitPlugins(ref);
   final query = ref.watch(searchQueryProvider);
   if (query.isEmpty) return [];
 
@@ -355,6 +362,7 @@ final interleavedAggregatedProvider = FutureProvider<List<Song>>((ref) async {
 });
 
 final hotSearchTagsProvider = FutureProvider<List<String>>((ref) async {
+  await _waitPlugins(ref);
   final sourceId = ref.watch(searchSourceIdProvider);
   final manager = ref.watch(musicSourceManagerProvider);
   final effectiveSourceId = sourceId == 'all' ? 'wy' : sourceId;
@@ -362,6 +370,7 @@ final hotSearchTagsProvider = FutureProvider<List<String>>((ref) async {
 });
 
 final searchSuggestionsProvider = FutureProvider<List<String>>((ref) async {
+  await _waitPlugins(ref);
   final query = ref.watch(searchQueryProvider);
   if (query.isEmpty) return [];
 
@@ -432,8 +441,8 @@ final allAvailableSourcesProvider = Provider<List<SourceInfo>>((ref) {
 
   final searchSources = ref.watch(searchSupportedSourcesProvider);
 
-  final allSources = <SourceInfo>[const SourceInfo(id: 'all', name: '聚合搜索')];
-  final seenIds = <String>{'all'};
+  final allSources = <SourceInfo>[];
+  final seenIds = <String>{};
 
   for (final source in searchSources) {
     if (!seenIds.contains(source.id)) {
@@ -442,10 +451,8 @@ final allAvailableSourcesProvider = Provider<List<SourceInfo>>((ref) {
     }
   }
 
-  if (allSources.length == 1) {
-    allSources.addAll(SourceInfo.builtInSources);
-  }
-
+  // 插件自身已提供「聚合」音源，不再额外插入宿主的「聚合搜索」。
+  // 内置 Dart 音源也已移除：无插件时列表为空，让 UI 反映真实插件状态。
   return allSources;
 });
 

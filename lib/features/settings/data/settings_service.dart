@@ -199,7 +199,7 @@ class SettingsService {
       _prefs.getBool('lyric_show_translation') ?? true;
   Future<void> setLyricShowTranslation(bool v) =>
       _prefs.setBool('lyric_show_translation', v);
-  bool getLyricShowRoman() => _prefs.getBool('lyric_show_roman') ?? true;
+  bool getLyricShowRoman() => _prefs.getBool('lyric_show_roman') ?? false;
   Future<void> setLyricShowRoman(bool v) =>
       _prefs.setBool('lyric_show_roman', v);
   bool getLyricEnableBlur() => _prefs.getBool('lyric_enable_blur') ?? true;

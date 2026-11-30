@@ -101,6 +101,25 @@ class ResponsiveLayout {
     return 2;
   }
 
+  /// 网格间距，与 `gridCrossAxisCount` / `gridItemWidth` 配套使用。
+  static double gridSpacing(BuildContext context) =>
+      isTablet(context) ? 16.0 : 12.0;
+
+  /// 页面内容区宽度（扣掉侧边栏与左右 page padding）。
+  /// 插件贡献的卡片列表用它计算单元宽度，才能与原生 Grid 两端对齐。
+  static double gridContentWidth(BuildContext context) {
+    final width = MediaQuery.sizeOf(context).width;
+    final available = shouldShowSidebar(context) ? width - sidebarWidth : width;
+    return available - 2 * horizontalPadding(context);
+  }
+
+  /// 与 `SliverGridDelegateWithFixedCrossAxisCount` 计算一致的单元宽度。
+  static double gridItemWidth(BuildContext context) {
+    final count = gridCrossAxisCount(context);
+    final spacing = gridSpacing(context);
+    return (gridContentWidth(context) - spacing * (count - 1)) / count;
+  }
+
   /// Returns responsive grid delegate based on screen size.
   static SliverGridDelegate gridDelegate(
     BuildContext context, {

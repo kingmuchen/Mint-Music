@@ -1,7 +1,7 @@
 name: mintmusic
 description: "薄荷音乐 - A Flutter music player replicating CeruMusic for Android"
 publish_to: 'none'
-version: 1.1.1+11
+version: 1.2.0+12
 
 environment:
   sdk: ^3.11.4
@@ -42,6 +42,8 @@ dependencies:
   archive: ^4.0.4
   on_audio_query: ^2.9.0
   flutter_js: ^0.8.7
+  wasm_run: ^0.1.0+2
+  wasm_run_flutter: ^0.1.0
   xml: ^6.5.0
   palette_generator: ^0.3.3+4
   gbk_codec: ^0.4.0
@@ -66,6 +68,10 @@ dev_dependencies:
   riverpod_generator: ^2.6.3
 
 dependency_overrides:
+  # fork: 顶层 MethodChannel 改为惰性注册，使 QuickJsRuntime2 可在后台 Isolate
+  # 构造（CeruMusic worker 模型），避免 Apple Music WASM 分片阻塞 UI 线程。
+  flutter_js:
+    path: third_party/flutter_js
   record_linux: ^1.3.1
   # url_launcher_android >= 6.3.26 requires AGP 8.9.1+ (androidx.core 1.17.0 / browser 1.9.0),
   # which exceeds this project's AGP 8.6.0 / Android Studio support range.

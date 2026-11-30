@@ -91,6 +91,37 @@ function __lxEventName(value) {
   return String(value || '').replace(/^lx[._:-]/i, '').toLowerCase();
 }
 
+// 对齐 CeruMusic converter-event-driven.ts 的 updateAlert 归一化：
+// 插件只提供 log/updateUrl，宿主负责生成结构化更新通知，并校验链接协议。
+function __lxNormalizeUpdateAlert(data) {
+  if (!data || !data.log) {
+    console.error('[LX Adapter] updateAlert 缺少必需的 log 参数');
+    return null;
+  }
+  var log = String(data.log);
+  if (log.length > 1024) {
+    log = log.substring(0, 1024);
+    console.warn('[LX Adapter] 更新日志超过 1024 字符，已截断');
+  }
+  var updateUrl = data.updateUrl ? String(data.updateUrl) : '';
+  if (updateUrl.length > 1024) {
+    updateUrl = updateUrl.substring(0, 1024);
+    console.warn('[LX Adapter] 更新地址超过 1024 字符，已截断');
+  }
+  if (updateUrl && !/^https?:\\/\\//i.test(updateUrl)) {
+    console.error('[LX Adapter] updateUrl 必须是 HTTP 协议的 URL 地址');
+    updateUrl = '';
+  }
+  var pluginName = String(pluginInfo.name || '');
+  return {
+    title: pluginName + ' 有新版本可用',
+    content: log,
+    url: updateUrl,
+    version: data.version ? String(data.version) : '',
+    pluginInfo: { name: pluginName, type: 'lx', forcedUpdate: false }
+  };
+}
+
 function __lxHasAction(source, action) {
   var actions = sourceActions[source];
   if (!actions && sources[source]) return action === 'musicUrl';
@@ -318,14 +349,19 @@ function __lxRequest(url, options, callback) {
     }
     if (normalizedEvent === 'updatealert' || normalizedEvent === 'update') {
       if (!__lxUpdateAlertSent) {
-        __lxUpdateAlertSent = true;
-        try {
-          console.log('[LX Adapter] updateAlert received, data type=' + typeof data + ', data=' + JSON.stringify(data));
-          cerumusic.NoticeCenter('update', data);
-          console.log('[LX Adapter] updateAlert NoticeCenter sent successfully');
-        } catch(e) {
-          console.log('[LX Adapter] updateAlert error: ' + e);
+        var notice = __lxNormalizeUpdateAlert(data);
+        if (notice) {
+          __lxUpdateAlertSent = true;
+          try {
+            console.log('[LX Adapter] updateAlert received, data type=' + typeof data + ', data=' + JSON.stringify(data));
+            cerumusic.NoticeCenter('update', notice);
+            console.log('[LX Adapter] updateAlert NoticeCenter sent successfully');
+          } catch(e) {
+            console.log('[LX Adapter] updateAlert error: ' + e);
+          }
         }
+      } else {
+        console.warn('[LX Adapter] updateAlert 事件每次运行脚本只能调用一次，忽略重复调用');
       }
       return Promise.resolve();
     }

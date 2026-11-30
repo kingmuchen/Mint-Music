@@ -12,6 +12,7 @@ import '../../../shared/widgets/song_action_sheet.dart';
 import '../../../shared/widgets/song_list_item.dart';
 import '../../../shared/widgets/song_selection.dart';
 import '../application/discover_providers.dart';
+import '../domain/models/playlist.dart';
 import '../../library/application/playlist_providers.dart';
 import '../../library/domain/models/playlist.dart' as local;
 import '../../player/application/playback_controller.dart';
@@ -19,9 +20,16 @@ import '../../player/domain/models/song.dart';
 import '../../player/presentation/mini_player.dart';
 
 class PlaylistDetailPage extends ConsumerStatefulWidget {
-  const PlaylistDetailPage({super.key, required this.playlistId});
+  const PlaylistDetailPage({
+    super.key,
+    required this.playlistId,
+    this.pluginId,
+  });
 
   final String playlistId;
+
+  /// 从「我的歌单」插件账号区块进入时，携带提供该歌单的插件 ID。
+  final String? pluginId;
 
   @override
   ConsumerState<PlaylistDetailPage> createState() => _PlaylistDetailPageState();
@@ -48,9 +56,17 @@ class _PlaylistDetailPageState extends ConsumerState<PlaylistDetailPage> {
     });
   }
 
+  FutureProvider<Playlist?> get _detailProvider {
+    final pluginId = widget.pluginId;
+    if (pluginId != null && pluginId.isNotEmpty) {
+      return pluginPlaylistDetailProvider('$pluginId|${widget.playlistId}');
+    }
+    return playlistDetailProvider(widget.playlistId);
+  }
+
   void _checkIfFavorited() {
     final playlistsAsync = ref.read(playlistsProvider);
-    final playlistAsync = ref.read(playlistDetailProvider(widget.playlistId));
+    final playlistAsync = ref.read(_detailProvider);
 
     playlistAsync.whenData((discoverPlaylist) {
       if (discoverPlaylist == null) return;
@@ -140,7 +156,7 @@ class _PlaylistDetailPageState extends ConsumerState<PlaylistDetailPage> {
   @override
   Widget build(BuildContext context) {
     final colors = ref.watch(themeColorsProvider);
-    final playlistAsync = ref.watch(playlistDetailProvider(widget.playlistId));
+    final playlistAsync = ref.watch(_detailProvider);
 
     // 提前计算当前播放歌曲在本歌单中的索引，用于定位按钮。
     // 在外层 Stack 中直接渲染 FAB，避免嵌套 Stack 裁剪导致按钮不可见。

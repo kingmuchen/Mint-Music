@@ -45,7 +45,13 @@ final playbackControllerProvider =
       controller.getQualityForSource = (sourceId) {
         final sourceQuality = ref.read(sourceQualityProvider);
         final globalQuality = ref.read(globalQualityProvider);
-        final sourceName = kSourceIdToName[sourceId];
+        // 音源卡片的音质是按「展示名」保存的（内置源用中文名，插件源用插件
+        // 声明的名称）。插件音源（如 Apple Music 的 `am`）不在内置映射表里，
+        // 旧实现会直接落到全局音质，用户在卡片里选的无损被忽略、实际按 320k
+        // 解析，全屏播放页的音质按钮也就显示 320k。
+        final sourceName =
+            kSourceIdToName[sourceId] ??
+            musicSourceManager.pluginSourceName(sourceId);
         if (sourceName != null && sourceQuality.containsKey(sourceName)) {
           return sourceQuality[sourceName]!;
         }
@@ -56,6 +62,17 @@ final playbackControllerProvider =
       );
       controller.onEnsureMusicSourcesReady = () =>
           ref.read(pluginInitializedProvider.future);
+      // CeruMusic: sourceQualityMap keys → supportedSources keys。
+      controller.getAvailableSourceIds = () {
+        final configured = _chineseNamesToSourceIds(
+          ref.read(sourceQualityProvider).keys.toList(),
+        );
+        if (configured.isNotEmpty) return configured;
+        return musicSourceManager
+            .getPluginSupportedSources()
+            .map((source) => source.id)
+            .toList();
+      };
 
       final sourceQuality = ref.read(sourceQualityProvider);
       final activeIds = _chineseNamesToSourceIds(sourceQuality.keys.toList());
@@ -73,6 +90,19 @@ final playbackControllerProvider =
       ref.listen(autoQualityDowngradeProvider, (prev, next) {
         controller.setAutoQualityDowngrade(next);
       });
+
+      ref.listen(v2RoutingRevisionProvider, (_, __) {
+        controller.refreshAvailableQualities();
+      });
+      // v3 兼容环境切换洛雪音源 / 重新注册 Provider 后，音质能力也会变化。
+      final v3UiSub = ref.read(pluginServiceProvider).v3.uiEventStream.listen((
+        event,
+      ) {
+        if (event['type'] == 'entriesInvalidated') {
+          controller.refreshAvailableQualities();
+        }
+      });
+      ref.onDispose(v3UiSub.cancel);
 
       void syncAudioEffects() {
         controller.setAudioEffects(
@@ -210,6 +240,7 @@ class PlaybackController extends StateNotifier<PlaybackState> {
   Map<String, dynamic>? Function()? onRestorePlaybackState;
   VoidCallback? onClearPlaybackState;
   Future<void> Function()? onEnsureMusicSourcesReady;
+  List<String> Function()? getAvailableSourceIds;
 
   int _currentPlayRequestId = 0;
   int? _qualitySwitchRequestId;
@@ -264,6 +295,8 @@ class PlaybackController extends StateNotifier<PlaybackState> {
       showMessage: (message, {backgroundColor}) {
         onMessage?.call(message, backgroundColor: backgroundColor);
       },
+      availableSourceIds: () =>
+          getAvailableSourceIds?.call() ?? const <String>[],
     );
     _init();
   }
@@ -486,9 +519,8 @@ class PlaybackController extends StateNotifier<PlaybackState> {
     try {
       await ensureReady().timeout(_musicSourceReadyTimeout);
     } catch (error) {
-      // Built-in sources are still available if a plugin has a load problem,
-      // so do not block playback forever. The current-source URL resolver
-      // below will perform its own controlled retry.
+      // 插件初始化失败不应无限阻塞播放；下方 URL 解析会自行做受控重试，
+      // 若插件不可用则按换源逻辑处理。
       debugPrint(
         '[PlaybackController] music source initialization wait failed: $error',
       );
@@ -499,8 +531,10 @@ class PlaybackController extends StateNotifier<PlaybackState> {
     Song song, {
     required String quality,
     required int requestId,
+    Duration? timeout,
     Set<String> excludedUrls = const <String>{},
   }) async {
+    final effectiveTimeout = timeout ?? _urlFetchTimeout;
     Future<List<PluginMusicUrlResult>> resolveOnce() async {
       try {
         return await _musicSourceManager
@@ -509,7 +543,7 @@ class PlaybackController extends StateNotifier<PlaybackState> {
               quality: quality,
               excludedUrls: excludedUrls,
             )
-            .timeout(_urlFetchTimeout);
+            .timeout(effectiveTimeout);
       } catch (error) {
         debugPrint(
           '[PlaybackController] current-source URL resolve failed: '
@@ -708,6 +742,10 @@ class PlaybackController extends StateNotifier<PlaybackState> {
   /// 2. 原源 URL 获取失败 → getCandidateSongs 换源
   /// 3. 播放器运行时 error → error listener 中 getCandidateSongs 换源
   static const Duration _urlFetchTimeout = Duration(seconds: 12);
+  // v3 插件（如 Apple Music）解析时会逐段下载并整理音频分片，明显慢于
+  // 常规 CDN 直链；12s 会在插件返回前触发自动换源。与插件宿主 60s 超时保持
+  // 一致但留少量余量。
+  static const Duration _pluginUrlFetchTimeout = Duration(seconds: 50);
   static const Duration _audioSetTimeout = Duration(seconds: 10);
   static const Duration _musicSourceReadyTimeout = Duration(seconds: 12);
 
@@ -765,7 +803,6 @@ class PlaybackController extends StateNotifier<PlaybackState> {
                 sourceId == 'kw')
         ? _musicSourceManager.getPic(
             song,
-            preferBuiltIn: sourceId == 'kw',
             bypassCache: sourceId == 'kw',
           )
         : null;
@@ -782,9 +819,12 @@ class PlaybackController extends StateNotifier<PlaybackState> {
         ? <String>[quality]
         : _musicSourceManager.getSupportedQualitiesForSourceId(sourceId);
     if (!availableQualities.contains(quality)) {
-      final fallback = availableQualities.isNotEmpty
-          ? availableQualities.last
-          : '320k';
+      // 不支持时按「不高于请求值的最高档」降级，而不是直接跳到最高档
+      // （旧行为会让选 320k 的场景意外去解析 hires）。
+      final fallback = _musicSourceManager.pickSupportedQuality(
+        availableQualities,
+        quality,
+      );
       state = state.copyWith(
         currentIndex: index,
         currentSong: initialSong,
@@ -841,6 +881,9 @@ class PlaybackController extends StateNotifier<PlaybackState> {
           currentSongToPlay,
           quality: state.currentQuality,
           requestId: requestId,
+          timeout: _musicSourceManager.hasResolvePlugin(sourceId)
+              ? _pluginUrlFetchTimeout
+              : _urlFetchTimeout,
         );
         urlToPlay = resolvedUrlCandidates.isEmpty
             ? null
@@ -1562,7 +1605,9 @@ class PlaybackController extends StateNotifier<PlaybackState> {
       state = state.copyWith(
         isLoading: false,
         isPlaying: true,
-        currentQuality: quality,
+        // 用插件实际解析到的音质回填，避免 UI 显示与真实流不一致
+        // （例如插件把 flac 降级成 320k 时仍显示「无损」）。
+        currentQuality: updatedSong.sourceQuality ?? quality,
         currentSong: updatedSong,
       );
       _finishQualitySwitch(requestId);
@@ -2216,6 +2261,31 @@ class PlaybackController extends StateNotifier<PlaybackState> {
 
   List<String> getAvailableQualities() {
     return state.availableQualities;
+  }
+
+  /// 平台实现或洛雪 Guest 变化后，立即同步当前歌曲的可用音质。
+  void refreshAvailableQualities() {
+    final song = state.currentSong;
+    final sourceId = song?.source;
+    if (song == null || sourceId == null || sourceId == 'local') return;
+
+    final qualities = _musicSourceManager.getSupportedQualitiesForSourceId(
+      sourceId,
+    );
+    final previous = state.availableQualities;
+    final unchanged = previous.length == qualities.length &&
+        previous.asMap().entries.every((e) => e.value == qualities[e.key]);
+    if (unchanged) return;
+
+    final currentQuality = qualities.contains(state.currentQuality)
+        ? state.currentQuality
+        : qualities.isNotEmpty
+            ? qualities.last
+            : state.currentQuality;
+    state = state.copyWith(
+      availableQualities: qualities,
+      currentQuality: currentQuality,
+    );
   }
 
   @override

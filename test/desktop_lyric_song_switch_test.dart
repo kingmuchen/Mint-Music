@@ -28,8 +28,8 @@ void main() {
     });
 
     test('加载中不可用：lines 仍是上一首的旧歌词', () {
-      // 这正是 LyricController.loadLyrics 开头的状态：
-      // 保留旧 lines 防止 AMLL 闪屏，但 currentSongId 已经是新歌。
+      // 防御性用例：即使提供方意外带上了旧歌词，只要处于加载中就不能展示。
+      // 当前 LyricController 切歌时会立即清空 lines，正常不会构造出该状态。
       final lyric = LyricState(
         lines: _lines('上一首的歌词'),
         isLoading: true,
@@ -54,7 +54,10 @@ void main() {
         currentSongId: 'a',
         currentSongSource: 'wy',
       );
-      expect(areLyricsReadyForSong(_song('a', source: 'local'), lyric), isFalse);
+      expect(
+        areLyricsReadyForSong(_song('a', source: 'local'), lyric),
+        isFalse,
+      );
     });
 
     test('已加载完成且属于当前歌曲时可用', () {

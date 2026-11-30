@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'app/app.dart';
 import 'core/services/audio_service_init.dart';
+import 'features/settings/application/plugin_providers.dart';
 import 'features/settings/application/settings_providers.dart';
 import 'shared/services/amll_toggle_service.dart';
 import 'features/player/presentation/widgets/amll_lyric_player.dart';
@@ -57,6 +58,16 @@ void main() async {
 
   print('>>> main: 启动应用...');
   runApp(UncontrolledProviderScope(container: container, child: const App()));
+
+  // 预热插件列表：首次进入「设置 → 插件管理」时才读列表会先渲染一圈加载动画，
+  // 数据到达后整页再重建一次，表现为「点一下卡一下」。这里在首帧之后（错开启动
+  // 帧）把列表读进内存，插件管理页首次打开即可直接出列表。只是 SharedPreferences
+  // 读取与 JSON 解析，开销很小。
+  WidgetsBinding.instance.addPostFrameCallback((_) {
+    Future<void>.delayed(const Duration(milliseconds: 300), () {
+      container.read(pluginsProvider);
+    });
+  });
 }
 
 class _NeteaseImageHttpOverrides extends HttpOverrides {

@@ -907,8 +907,7 @@ class _LocalPageState extends ConsumerState<LocalPage> {
         // 并发获取封面和歌词
         final results = await Future.wait([
           coverUrl == null
-              ? manager.getPic(candidate.key, preferBuiltIn: false)
-                  .timeout(const Duration(seconds: 8))
+              ? manager.getPic(candidate.key).timeout(const Duration(seconds: 8))
               : Future<String?>.value(coverUrl),
           manager.getLyricResult(candidate.key).timeout(const Duration(seconds: 8)),
         ]);

@@ -169,6 +169,17 @@ class _SearchPageState extends ConsumerState<SearchPage> {
     final sources = ref.watch(allAvailableSourcesProvider);
     final searchHistory = ref.watch(searchHistoryProvider);
 
+    // 插件切换后，当前选中的音源可能已不在列表里（如已移除的内置「聚合搜索」）。
+    ref.listen<List<SourceInfo>>(allAvailableSourcesProvider, (previous, next) {
+      if (next.isEmpty) return;
+      final current = ref.read(searchSourceIdProvider);
+      if (next.any((source) => source.id == current)) return;
+      final fallback = next.any((source) => source.id == 'wy')
+          ? 'wy'
+          : next.first.id;
+      ref.read(searchSourceIdProvider.notifier).state = fallback;
+    });
+
     ref.listen<String>(defaultSourceIdProvider, (previous, next) {
       if (previous != null && previous != next) {
         ref.read(searchSourceIdProvider.notifier).state = next;
@@ -692,6 +703,12 @@ class _SearchPageState extends ConsumerState<SearchPage> {
       ),
       color: colors.surface,
       elevation: 8,
+      // 与 CeruMusic 一致：卡片高度上限约 5 行，音源过多时在卡片内滚动
+      constraints: const BoxConstraints(
+        minWidth: 160,
+        maxWidth: 240,
+        maxHeight: 220,
+      ),
       items: sources.map((source) {
         return PopupMenuItem<String>(
           value: source.id,
@@ -705,6 +722,8 @@ class _SearchPageState extends ConsumerState<SearchPage> {
               Expanded(
                 child: Text(
                   source.name,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
                   style: TextStyle(
                     fontSize: 13,
                     color: source.id == currentSourceId
@@ -853,6 +872,7 @@ class _SearchPageState extends ConsumerState<SearchPage> {
             ),
           ),
         );
+      case 'qs':
       case 'qsvip':
         return Container(
           width: size,
@@ -876,6 +896,7 @@ class _SearchPageState extends ConsumerState<SearchPage> {
             ),
           ),
         );
+      case 'mix':
       case 'all':
         return Container(
           width: size,

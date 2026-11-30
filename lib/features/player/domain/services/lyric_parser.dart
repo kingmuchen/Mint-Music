@@ -727,7 +727,8 @@ bool isLrcxFormat(String text) {
       return true;
     }
     // 咪咕（Migu）风格：LRC 行时间戳 + 相对字时间标签 `[mm:ss.mmm]<相对起始,时长>字`
-    if (RegExp(r'^\[\d{1,2}:\d{2}\.\d{2,3}\].*<\d+,\d+>').hasMatch(trimmed)) {
+    // 毫秒位允许 1~3 位（老数据/部分来源只写 1 位）。
+    if (RegExp(r'^\[\d{1,2}:\d{2}\.\d{1,3}\].*<\d+,\d+>').hasMatch(trimmed)) {
       return true;
     }
   }
@@ -745,6 +746,90 @@ bool isMrcFormat(String text) {
     }
   }
   return false;
+}
+
+/// 识别 CeruMusic v2 插件返回的结构化歌词文档。
+bool isCrLyricFormat(String text) {
+  final trimmed = text.trimLeft();
+  if (!trimmed.startsWith('{')) return false;
+  try {
+    final decoded = jsonDecode(trimmed);
+    return decoded is Map && decoded['format']?.toString() == 'crlyric';
+  } catch (_) {
+    return false;
+  }
+}
+
+/// 解析 CrLyric：{format:'crlyric', version:1, offsetMs, lines:[...], plainText?}
+/// 所有时间字段均为毫秒；offsetMs 需要叠加到行/字时间上。
+List<LyricLine> parseCrLyric(String text) {
+  final decoded = jsonDecode(text);
+  if (decoded is! Map) return [];
+  final linesJson = decoded['lines'];
+  if (linesJson is! List) return [];
+
+  final offset = (decoded['offsetMs'] as num?)?.toInt() ?? 0;
+  final result = <LyricLine>[];
+
+  for (final entry in linesJson) {
+    if (entry is! Map) continue;
+    final start = ((entry['startTimeMs'] as num?)?.toInt() ?? 0) + offset;
+    final wordsJson = entry['words'];
+    final words = <LyricWord>[];
+
+    if (wordsJson is List) {
+      for (final w in wordsJson) {
+        if (w is! Map) continue;
+        final wordText = (w['text'] ?? w['word'] ?? '').toString();
+        if (wordText.isEmpty) continue;
+        final ws = ((w['startTimeMs'] as num?)?.toInt() ?? 0) + offset;
+        final we = ((w['endTimeMs'] as num?)?.toInt() ?? ws) + offset;
+        words.add(
+          LyricWord(
+            word: wordText,
+            startTimeMs: ws,
+            endTimeMs: we > ws ? we : ws + 500,
+            romanWord: w['romanization']?.toString(),
+          ),
+        );
+      }
+    }
+
+    if (words.isEmpty) {
+      final lineText = (entry['text'] ?? '').toString();
+      if (lineText.isEmpty) continue;
+      final rawEnd = (entry['endTimeMs'] as num?)?.toInt();
+      final end = rawEnd == null ? start + 3000 : rawEnd + offset;
+      words.add(
+        LyricWord(
+          word: lineText,
+          startTimeMs: start,
+          endTimeMs: end > start ? end : start + 3000,
+        ),
+      );
+    }
+
+    final rawLineEnd = (entry['endTimeMs'] as num?)?.toInt();
+    var end = rawLineEnd == null
+        ? words.fold<int>(start, (v, w) => max(v, w.endTimeMs))
+        : rawLineEnd + offset;
+    if (end <= start) end = start + 3000;
+
+    result.add(
+      LyricLine(
+        startTimeMs: start,
+        endTimeMs: end,
+        words: words,
+        translatedLyric: entry['translation']?.toString(),
+        romanLyric: entry['romanization']?.toString(),
+        isBG: entry['isBackground'] == true,
+        isDuet: entry['isDuet'] == true,
+      ),
+    );
+  }
+
+  result.sort((a, b) => a.startTimeMs.compareTo(b.startTimeMs));
+  return result;
 }
 
 bool isTtmlFormat(String text) {
@@ -847,13 +932,50 @@ List<LyricWord> _parseEnhancedLrcWords(
   return words;
 }
 
+/// 把结构化歌词导出为 CeruMusic 风格的逐字 LRC（Salt Player Lyrics）。
+///
+/// 行头写行级时间，词头 `<mm:ss.mmm>` 写词级绝对时间：
+/// `[00:12.00]<00:12.00>我<00:12.30>感<00:13.00>觉`
+///
+/// 这是下载 RetroMusic / CeruMusic 共用文本格式的关键：QRC、KRC、YRC、
+/// CrLyric JSON、TTML 都先统一解析成 [LyricLine]，再导出成同一种可被
+/// [parseEnhancedLrc] 读回的逐字文本，内嵌标签和旁车文件共用这一份内容。
+String exportEnhancedLrc(Iterable<LyricLine> lines) {
+  String timestamp(int ms) {
+    final safe = ms < 0 ? 0 : ms;
+    final mm = (safe ~/ 60000).toString().padLeft(2, '0');
+    final ss = ((safe % 60000) ~/ 1000).toString().padLeft(2, '0');
+    final mmm = (safe % 1000).toString().padLeft(3, '0');
+    return '$mm:$ss.$mmm';
+  }
+
+  final buffer = StringBuffer();
+  for (final line in lines) {
+    final words = line.words
+        .where((w) => w.word.trim().isNotEmpty)
+        .toList()
+      ..sort((a, b) => a.startTimeMs.compareTo(b.startTimeMs));
+    if (words.isEmpty) continue;
+
+    buffer.write('[${timestamp(line.startTimeMs)}]');
+    for (final word in words) {
+      final text = word.word.replaceAll('\r', ' ').replaceAll('\n', ' ').trim();
+      if (text.isEmpty) continue;
+      final start = max(line.startTimeMs, word.startTimeMs);
+      buffer.write('<${timestamp(start)}>$text');
+    }
+    buffer.writeln();
+  }
+  return buffer.toString().trim();
+}
+
 List<LyricLine> parseLrcx(String lrcxText) {
   if (lrcxText.isEmpty) return [];
 
   lrcxText = extractEmbeddedLyricContent(lrcxText);
   final lines = <LyricLine>[];
   final lineTimeExp = RegExp(r'^\[(\d+),(\d+)\]');
-  final lineTime2Exp = RegExp(r'^\[(\d{1,2}):(\d{2})\.(\d{2,3})\]');
+  final lineTime2Exp = RegExp(r'^\[(\d{1,2}):(\d{2})\.(\d{1,3})\]');
   final wordTimeExp = RegExp(r'<(\d+),(\d+)>');
 
   for (final rawLine in lrcxText.split('\n')) {
@@ -875,7 +997,12 @@ List<LyricLine> parseLrcx(String lrcxText) {
       final m = int.parse(lineMatch2.group(1)!);
       final s = int.parse(lineMatch2.group(2)!);
       var msStr = lineMatch2.group(3)!;
-      if (msStr.length == 2) msStr = '${msStr}0';
+      // 毫秒位数可能是 1 位（0.1s）/ 2 位（0.01s）/ 3 位（0.001s），统一补到 3 位。
+      if (msStr.length == 1) {
+        msStr = '${msStr}00';
+      } else if (msStr.length == 2) {
+        msStr = '${msStr}0';
+      }
       startTime = m * 60000 + s * 1000 + int.parse(msStr);
       content = trimmed.replaceFirst(lineTime2Exp, '');
       duration = 5000;
@@ -1098,6 +1225,23 @@ class _JsonChar {
   const _JsonChar(this.tx, this.relStart);
 }
 
+/// 歌词文本里是否包含**逐字（词级）**时间轴。
+///
+/// 兼容两种完全不同的形态：
+///   * 插件返回的 CrLyric JSON 文档（`{"format":"crlyric","lines":[{"words":[...]}]}`）；
+///   * 歌词插件与历史数据返回的文本格式（YRC / KRC / MRC / LRCx）。
+///
+/// 判定必须与渲染走同一个解析器，否则会出现「判定有逐字、实际渲染不出来」。
+bool hasWordLyric(String? crlyric) {
+  final text = crlyric?.trim() ?? '';
+  if (text.isEmpty) return false;
+  try {
+    return parseLyricAuto(text).any((line) => line.isYrc);
+  } catch (_) {
+    return false;
+  }
+}
+
 List<LyricLine> parseLyricAuto(String text) {
   if (text.isEmpty) return [];
 
@@ -1106,7 +1250,11 @@ List<LyricLine> parseLyricAuto(String text) {
   List<LyricLine> result;
   String format;
 
-  if (isTtmlFormat(text)) {
+  if (isCrLyricFormat(text)) {
+    // CeruMusic v2 插件（聆澜等）的 tracks.lyrics 返回结构化 CrLyric 文档。
+    format = 'crlyric';
+    result = parseCrLyric(text);
+  } else if (isTtmlFormat(text)) {
     format = 'ttml';
     result = parseTtml(text);
   } else if (isNeteaseJsonYrcFormat(text)) {
@@ -1248,6 +1396,30 @@ int _resolveTimedWordStart({
 }
 
 String extractEmbeddedLyricContent(String text) {
+  // v2 音源经 flutter_js 桥返回歌词时，部分平台（如 QQ/tx）会把整段文本
+  // 变成逗号分隔的字符码序列（"60,63,120,..." 即 "<?xml ..."）。先还原它，
+  // 否则 LRC 解析器会把这串数字当作歌词正文，得到 0 行、页面显示无歌词。
+  text = _decodeCharCodeSequence(text);
+
+  // QQ 音乐歌词接口返回 XML：<?xml ...?><Lyric><LrcContent><![CDATA[...]]>
+  final cdataMatches = RegExp(r'<!\[CDATA\[([\s\S]*?)\]\]>')
+      .allMatches(text)
+      .toList();
+  if (cdataMatches.isNotEmpty) {
+    final joined = cdataMatches.map((m) => m.group(1) ?? '').join('\n').trim();
+    if (joined.isNotEmpty) return _decodeXmlEntities(joined).trim();
+  }
+
+  // <LrcContent>纯文本</LrcContent>
+  final elementMatch = RegExp(
+    r'<(?:Lrc|Lyric)Content[^>]*>([\s\S]*?)</(?:Lrc|Lyric)Content>',
+    caseSensitive: false,
+  ).firstMatch(text);
+  if (elementMatch != null) {
+    final content = _decodeXmlEntities(elementMatch.group(1) ?? '').trim();
+    if (content.isNotEmpty) return content;
+  }
+
   if (!text.contains('LyricContent=')) return text.trim();
 
   final match = RegExp(
@@ -1257,6 +1429,43 @@ String extractEmbeddedLyricContent(String text) {
   if (match == null) return text.trim();
 
   return _decodeXmlEntities(match.group(2) ?? '').trim();
+}
+
+/// 把 "60,63,120,..." 形式的字符码序列还原为文本。
+/// 序列若全部 ≤ 255 按 UTF-8 字节解码，否则按 Unicode 码点解码。
+String _decodeCharCodeSequence(String text) {
+  final trimmed = text.trim();
+  // 正常 LRC 至少数十字符；纯数字文本不做处理，避免误伤。
+  if (trimmed.isEmpty || trimmed.length < 16) return text;
+  final parts = trimmed.split(',');
+  if (parts.length < 16) return text;
+
+  final values = <int>[];
+  for (final part in parts) {
+    final value = int.tryParse(part.trim());
+    if (value == null || value < 0 || value > 0x10FFFF) return text;
+    values.add(value);
+  }
+
+  String decoded;
+  if (values.every((value) => value <= 0xFF)) {
+    try {
+      decoded = utf8.decode(values);
+    } catch (_) {
+      decoded = String.fromCharCodes(values);
+    }
+  } else {
+    decoded = String.fromCharCodes(values);
+  }
+
+  // 只有当还原结果看起来像歌词/标记文本时才采用。
+  if (decoded.isEmpty ||
+      (!decoded.contains('<') &&
+          !decoded.contains('[') &&
+          !decoded.contains('\n'))) {
+    return text;
+  }
+  return decoded;
 }
 
 String _decodeXmlEntities(String text) {

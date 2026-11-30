@@ -268,7 +268,6 @@ class LocalMetadataFetcher {
     try {
       return await _musicSourceManager.getPic(
         candidate.song,
-        preferBuiltIn: false,
       ).timeout(const Duration(seconds: 8));
     } catch (_) {
       return null;

@@ -8,23 +8,43 @@ import 'package:dio/dio.dart';
 import 'package:dio/io.dart';
 import 'package:flutter_js/flutter_js.dart';
 import 'package:pointycastle/export.dart' as pc;
+import 'v2_prelude.dart';
 
 /// Data emitted when a plugin sends a `pluginNotice` with type `update`
 /// (i.e. the plugin itself detected an available update via
 /// `lx.send('updateAlert', ...)`).
 
 class JsEngineService {
+  /// v2 制品体积可达 1MB+，激活耗时远超旧版 LX 脚本；允许调用方放宽
+  /// QuickJS 的单次 evaluate 超时（默认仍保持旧版 5s）。
+  final int quickJsTimeoutMilliseconds;
+
+  JsEngineService({this.quickJsTimeoutMilliseconds = 5000});
+
   JavascriptRuntime? _runtime;
   late final Dio _dio;
   final Map<int, Timer> _timers = {};
   final Set<int> _activeTimerIds = <int>{};
+  Timer? _microtaskPump;
+  final Map<String, Completer<String?>> _pendingMethodResults = {};
 
   bool _initialized = false;
   bool _runtimeFaulted = false;
+  bool _v2Injected = false;
+
+  /// v2 宿主能力回调。由 V2PluginService 设置，负责鉴权并执行具体能力。
+  Future<Object?> Function(String method, Map<String, dynamic> data)?
+      _v2HostCallHandler;
+  String Function(String json)? _syncWasmHandler;
+  void Function(String kind, String id, Map<String, dynamic> extra)?
+      _v2RegisterHandler;
+  void Function(String kind, String id)? _v2UnregisterHandler;
+  void Function(String token, int status, Map<String, dynamic> headers)?
+      _v3ServerHeadersHandler;
+  void Function(String token, String base64)? _v3ServerChunkHandler;
 
   static const String _apiVersion = '1.0.3';
   static const String _environment = 'nodejs';
-  static const int _quickJsTimeoutMilliseconds = 5000;
   static const int _maxActiveTimers = 256;
   static const int _minTimerDelayMilliseconds = 1;
   static const int _maxTimerDelayMilliseconds = 24 * 60 * 60 * 1000;
@@ -34,7 +54,8 @@ class JsEngineService {
   Future<void> init() async {
     if (_initialized) return;
 
-    final httpClient = HttpClient()..badCertificateCallback = (_, _, _) => true;
+    final httpClient = HttpClient()
+      ..badCertificateCallback = (_, _, _) => true;
     _dio = Dio()
       ..httpClientAdapter = IOHttpClientAdapter(
         createHttpClient: () => httpClient,
@@ -62,7 +83,7 @@ class JsEngineService {
     if (Platform.isAndroid || Platform.isWindows || Platform.isLinux) {
       _runtime = QuickJsRuntime2(
         stackSize: 1024 * 1024,
-        timeout: _quickJsTimeoutMilliseconds,
+        timeout: quickJsTimeoutMilliseconds,
       );
     } else {
       _runtime = getJavascriptRuntime();
@@ -74,8 +95,25 @@ class JsEngineService {
     _runtime!.onMessage('lxZlib', _handleZlibRequest);
     _runtime!.onMessage('timerRequest', _handleTimerRequest);
     _runtime!.onMessage('timerCancel', _handleTimerCancel);
+    _runtime!.onMessage('v2HostCall', _handleV2HostCall);
+    _runtime!.onMessage('v2Register', _handleV2Register);
+    _runtime!.onMessage('v2Unregister', _handleV2Unregister);
+    // 同步加密桥：flutter_js 的 sendMessage 会把 Dart 回调返回值同步回传 JS。
+    // 插件的 RSA(encSecKey)/zlib(unzipSync) 都是同步 API，旧异步桥返回 Promise 导致失败。
+    _runtime!.onMessage('syncCrypto', _handleSyncCrypto);
+    _runtime!.onMessage('syncWasm', _handleSyncWasm);
+    _runtime!.onMessage('v3ServerHeaders', _handleV3ServerHeaders);
+    _runtime!.onMessage('v3ServerChunk', _handleV3ServerChunk);
+    _runtime!.onMessage('pluginResult', _handlePluginResult);
 
     _initialized = true;
+    // CeruMusic 把微任务留在 worker 里跑；QuickJS 在 UI isolate，必须用一个
+    // 统一的节拍泵。若让每个 callPluginMethod 各自循环泵，并发调用会成倍
+    // 占用 UI 线程，这正是 Apple Music 分片生成时掉帧的主因。
+    _microtaskPump = Timer.periodic(const Duration(milliseconds: 8), (_) {
+      if (!isRuntimeHealthy || _pendingMethodResults.isEmpty) return;
+      _executePendingJob();
+    });
     _runtimeFaulted = false;
 
     print('[JsEngine] 初始化完成');
@@ -128,7 +166,9 @@ class JsEngineService {
 
   void _executePendingJob() {
     if (_runtimeFaulted) return;
-    for (var i = 0; i < 10; i++) {
+    // 一次泵只处理有限个微任务，避免长时间占用 UI isolate。统一节拍会
+    // 在下一个 8ms 周期继续，既保证进展又不阻塞渲染帧。
+    for (var i = 0; i < 40; i++) {
       final hasMore = runtime.executePendingJob();
       if (hasMore == 0) break;
     }
@@ -260,48 +300,101 @@ var setInterval = __mintSafeSetInterval;
 var clearInterval = __mintSafeClearInterval;
 
 if (typeof Buffer === 'undefined') {
+  // Node Buffer 语义垫片（真机 QuickJS 里没有 Node Buffer）。
+  //
+  // 踩过的坑（都会直接导致「酷狗/QQ 歌词乱码或取不到」）：
+  //   1. toString(encoding) 必须按 encoding 解码，默认 utf-8；
+  //      否则中文歌词会变成 "239,187,191,..." 这种逗号串。
+  //   2. slice/subarray 必须返回「仍然是 Buffer」的对象。
+  //      数组默认的 slice 返回普通数组，toString 会退化成逗号串，
+  //      插件里 Buffer.from(x,'base64').subarray(4) 这类写法就拿不到字节。
+  //   3. from() 要能吃 Uint8Array / ArrayBuffer，
+  //      否则字节数组会被当成空 Buffer（解密结果全空）。
   function __makeBuffer(arr) {
     if (!Array.isArray(arr)) arr = [];
+    arr.__mintIsBuffer = true;
     arr.toString = function(encoding) {
-      if (encoding === 'base64') return __bytesToBase64(arr);
-      if (encoding === 'hex') return __bytesToHex(arr);
+      var enc = encoding ? String(encoding).toLowerCase() : '';
+      if (enc === 'base64') return __bytesToBase64(arr);
+      if (enc === 'base64url') return __bytesToBase64Url(arr);
+      if (enc === 'hex') return __bytesToHex(arr);
+      if (enc === 'latin1' || enc === 'binary') return __bytesToLatin1(arr);
+      if (enc === 'ascii') return __bytesToAscii(arr);
       return __bytesToString(arr);
     };
+    // slice / subarray 保持 Buffer 语义（Node 返回的也是 Buffer）。
+    var cut = function(begin, end) {
+      return __makeBuffer(Array.prototype.slice.call(arr, begin, end));
+    };
+    arr.slice = cut;
+    arr.subarray = cut;
     return arr;
   }
   var Buffer = {
-    alloc: function(size) {
+    alloc: function(size, fill) {
       var arr = [];
-      for (var i = 0; i < size; i++) arr.push(0);
+      var value = typeof fill === 'number' ? (fill & 0xFF) : 0;
+      for (var i = 0; i < size; i++) arr.push(value);
       return __makeBuffer(arr);
     },
     from: function(data, encoding) {
       if (typeof data === 'string') {
-        if (encoding === 'base64') {
+        var enc = encoding ? String(encoding).toLowerCase() : '';
+        if (enc === 'base64' || enc === 'base64url') {
           return __makeBuffer(__base64ToBytes(data));
         }
-        if (encoding === 'hex') {
+        if (enc === 'hex') {
           return __makeBuffer(__hexToBytes(data));
+        }
+        if (enc === 'latin1' || enc === 'binary') {
+          return __makeBuffer(__latin1ToBytes(data));
         }
         return __makeBuffer(__stringToBytes(data));
       }
-      if (Array.isArray(data)) return __makeBuffer(data.slice());
+      if (data instanceof Uint8Array) {
+        return __makeBuffer(Array.prototype.slice.call(data));
+      }
+      if (typeof ArrayBuffer !== 'undefined' && data instanceof ArrayBuffer) {
+        return __makeBuffer(Array.prototype.slice.call(new Uint8Array(data)));
+      }
+      if (Array.isArray(data)) return __makeBuffer(Array.prototype.slice.call(data));
       return __makeBuffer([]);
     },
     isBuffer: function(obj) {
+      if (!obj || typeof obj !== 'object') return false;
+      if (obj.__mintIsBuffer === true) return true;
       return Array.isArray(obj);
     },
-    concat: function(list) {
+    concat: function(list, totalLength) {
       var result = [];
       for (var i = 0; i < list.length; i++) {
-        if (Array.isArray(list[i])) {
-          result = result.concat(list[i]);
+        var piece = list[i];
+        if (piece == null) continue;
+        if (Array.isArray(piece)) {
+          result = result.concat(piece);
+        } else if (piece instanceof Uint8Array) {
+          result = result.concat(Array.prototype.slice.call(piece));
         }
+      }
+      if (typeof totalLength === 'number' && totalLength >= 0 && totalLength < result.length) {
+        result = result.slice(0, totalLength);
       }
       return __makeBuffer(result);
     },
+    byteLength: function(str, encoding) {
+      if (typeof str !== 'string') return str ? str.length : 0;
+      var enc = encoding ? String(encoding).toLowerCase() : '';
+      if (enc === 'base64' || enc === 'base64url') return __base64ToBytes(str).length;
+      if (enc === 'hex') return Math.floor(str.length / 2);
+      return __stringToBytes(str).length;
+    },
     prototype: {
       toString: function(encoding) {
+        var enc = encoding ? String(encoding).toLowerCase() : '';
+        if (enc === 'base64') return __bytesToBase64(this);
+        if (enc === 'base64url') return __bytesToBase64Url(this);
+        if (enc === 'hex') return __bytesToHex(this);
+        if (enc === 'latin1' || enc === 'binary') return __bytesToLatin1(this);
         return __bytesToString(this);
       }
     }
@@ -490,20 +583,53 @@ function __bytesToString(bytes) {
   return result;
 }
 
+function __bytesToLatin1(bytes) {
+  if (!Array.isArray(bytes)) return String(bytes);
+  var out = '';
+  for (var i = 0; i < bytes.length; i++) out += String.fromCharCode(bytes[i] & 0xFF);
+  return out;
+}
+
+function __bytesToAscii(bytes) {
+  if (!Array.isArray(bytes)) return String(bytes);
+  var out = '';
+  for (var i = 0; i < bytes.length; i++) out += String.fromCharCode(bytes[i] & 0x7F);
+  return out;
+}
+
+function __latin1ToBytes(str) {
+  var out = [];
+  for (var i = 0; i < str.length; i++) out.push(str.charCodeAt(i) & 0xFF);
+  return out;
+}
+
+function __bytesToBase64Url(bytes) {
+  var b64 = __bytesToBase64(bytes);
+  var out = '';
+  for (var i = 0; i < b64.length; i++) {
+    var ch = b64.charAt(i);
+    if (ch === '=') break;
+    out += ch === '+' ? '-' : (ch === '/' ? '_' : ch);
+  }
+  return out;
+}
+
 function __base64ToBytes(base64) {
   var chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
   var lookup = {};
   for (var i = 0; i < chars.length; i++) lookup[chars[i]] = i;
+  // base64url（'-' / '_'）也要能解。
+  var input = String(base64).replace(/-/g, '+').replace(/_/g, '/');
   var bytes = [];
-  var len = base64.length;
+  var len = input.length;
   for (var i = 0; i < len; i += 4) {
-    var a = lookup[base64[i]] || 0;
-    var b = lookup[base64[i+1]] || 0;
-    var c = lookup[base64[i+2]] || 0;
-    var d = lookup[base64[i+3]] || 0;
+    var a = lookup[input[i]] || 0;
+    var b = lookup[input[i+1]] || 0;
+    var c = lookup[input[i+2]] || 0;
+    var d = lookup[input[i+3]] || 0;
     bytes.push((a << 2) | (b >> 4));
-    if (base64[i+2] !== '=') bytes.push(((b & 0xF) << 4) | (c >> 2));
-    if (base64[i+3] !== '=') bytes.push(((c & 0x3) << 6) | d);
+    if (input[i+2] !== '=') bytes.push(((b & 0xF) << 4) | (c >> 2));
+    if (input[i+3] !== '=') bytes.push(((c & 0x3) << 6) | d);
   }
   return bytes;
 }
@@ -1057,6 +1183,16 @@ function __zlibRequest(action, data) {
           headers[k.toString()] = v.toString();
         });
       }
+      // 对齐 CeruMusic：插件未显式声明 UA 时补上浏览器 UA，否则酷狗/网易/
+      // 咪咕/汽水等接口会返回 connection reset、400/411 或非 JSON 数据。
+      if (!headers.keys.any((k) => k.toLowerCase() == 'user-agent')) {
+        headers['User-Agent'] =
+            'Mozilla/5.0 (Linux; Android 6.0; Nexus 5 Build/MRA58N) '
+            'AppleWebKit/537.36 (KHTML, like Gecko) '
+            'Chrome/139.0.0.0 Mobile Safari/537.36';
+      }
+      // 压缩交给 HttpClient.autoCompress 处理，避免 deflate 响应被当作文本。
+      headers.removeWhere((k, _) => k.toLowerCase() == 'accept-encoding');
 
       final timeout = (options['timeout'] as int?) ?? 10000;
 
@@ -1130,6 +1266,17 @@ function __zlibRequest(action, data) {
       print('[JsEngine] HTTP请求成功: ${response.statusCode} $url');
       _resolveRequest(requestId, true, resultJson);
     } catch (e) {
+      // 明文 http 请求在运营商网络 / 公共 WiFi 下常被直接阻断（连接超时），
+      // 或被劫持成运营商提示页。GET 是幂等的，失败后自动回退到 https 再试一次
+      // （酷狗歌词、咪咕评论等插件仍写的是 http:// 的旧端点）。
+      final method = (options['method'] as String?)?.toUpperCase() ?? 'GET';
+      if (method == 'GET' && url.startsWith('http://')) {
+        final httpsUrl = 'https://${url.substring(7)}';
+        print('[JsEngine] HTTP请求失败，回退 https 重试: $httpsUrl');
+        // 内层无论成功失败都会给该 requestId 一个结果，这里不再重复处理。
+        await _executeHttpRequest(requestId, httpsUrl, options);
+        return;
+      }
       final isTimeout =
           e is DioException &&
           (e.type == DioExceptionType.connectionTimeout ||
@@ -1234,142 +1381,314 @@ function __zlibRequest(action, data) {
     }
   }
 
+  // ---------------------------------------------------------------------------
+  // v2 插件运行时桥
+  // ---------------------------------------------------------------------------
+
+  void setV2Handlers({
+    Future<Object?> Function(String method, Map<String, dynamic> data)? onHostCall,
+    void Function(String kind, String id, Map<String, dynamic> extra)? onRegister,
+    void Function(String kind, String id)? onUnregister,
+  }) {
+    _v2HostCallHandler = onHostCall;
+    _v2RegisterHandler = onRegister;
+    _v2UnregisterHandler = onUnregister;
+  }
+
+  /// 注入 v2 前导脚本。必须在执行 v2 插件代码之前调用一次。
+  JsEvalResult injectV2Runtime() {
+    if (_v2Injected) {
+      return JsEvalResult('already injected', null);
+    }
+    // v2 前导复用了旧版注入的 Buffer / console / 安全定时器 / crypto 桥。
+    final legacy = injectCeruMusicApi();
+    if (legacy.isError) return legacy;
+    final result = evaluate(V2Prelude.bootstrap());
+    if (!result.isError) {
+      _v2Injected = true;
+    }
+    return result;
+  }
+
+  void _handleV2Register(dynamic args) {
+    try {
+      final data = _parseArgs(args);
+      _v2RegisterHandler?.call(
+        data['kind']?.toString() ?? '',
+        data['id']?.toString() ?? '',
+        data['extra'] is Map
+            ? Map<String, dynamic>.from(data['extra'])
+            : <String, dynamic>{},
+      );
+    } catch (e) {
+      print('[JsEngine] v2Register 解析失败: $e');
+    }
+  }
+
+  void _handleV2Unregister(dynamic args) {
+    try {
+      final data = _parseArgs(args);
+      _v2UnregisterHandler?.call(
+        data['kind']?.toString() ?? '',
+        data['id']?.toString() ?? '',
+      );
+    } catch (e) {
+      print('[JsEngine] v2Unregister 解析失败: $e');
+    }
+  }
+
+  /// 同步加密桥：JS 调 sendMessage('syncCrypto', json)，Dart 同步返回字符串。
+  /// 用于插件里必须是同步语义的 API（RSA encSecKey 等）。
+  String _handleSyncCrypto(dynamic args) {
+    try {
+      final data = _parseArgs(args);
+      final action = data['action']?.toString() ?? '';
+      if (action == 'rsaEncrypt') {
+        final plain = _decodeBase64Bytes(data['data']?.toString() ?? '');
+        final key = data['key']?.toString() ?? '';
+        final enc = _rsaEncryptNoPadding(plain, key);
+        return base64Encode(enc);
+      }
+      if (action == 'aesEncrypt') {
+        final mode = data['mode']?.toString() ?? 'aes-128-ecb';
+        final plain = _decodeBase64Bytes(data['data']?.toString() ?? '');
+        final key = _decodeBase64Bytes(data['key']?.toString() ?? '');
+        final iv = _decodeBase64Bytes(data['iv']?.toString() ?? '');
+        return base64Encode(_aesEncryptBytes(plain, mode, key, iv));
+      }
+      if (action == 'inflate' || action == 'deflate') {
+        final input = _decodeBase64Bytes(data['data']?.toString() ?? '');
+        final out = action == 'deflate'
+            ? ZLibEncoder().encode(input)
+            : ZLibDecoder().decodeBytes(input);
+        return base64Encode(out);
+      }
+      return '';
+    } catch (e) {
+      print('[JsEngine] syncCrypto error: $e');
+      return '';
+    }
+  }
+
+  /// 由 v3 插件服务注入 WASM 同步桥。
+  void setSyncWasmHandler(String Function(String json)? handler) {
+    _syncWasmHandler = handler;
+  }
+
+  void setV3ServerStreamHandlers({
+    void Function(String token, int status, Map<String, dynamic> headers)?
+        onHeaders,
+    void Function(String token, String base64)? onChunk,
+  }) {
+    _v3ServerHeadersHandler = onHeaders;
+    _v3ServerChunkHandler = onChunk;
+  }
+
+  void _handleV3ServerHeaders(dynamic args) {
+    final data = _parseArgs(args);
+    final handler = _v3ServerHeadersHandler;
+    if (handler == null) return;
+    // 状态码必须一起透出：插件用 206 + Content-Range 表达 Range 分段响应，
+    // 宿主丢掉状态码时播放器会把 Range 请求当成 200 全量响应，拖动进度后
+    // 解码出错位数据 —— 表现为「跳转后没有声音」。
+    handler(
+      data['token']?.toString() ?? '',
+      (data['status'] as num?)?.toInt() ?? 200,
+      (data['headers'] as Map?)?.cast<String, dynamic>() ?? const {},
+    );
+  }
+
+  void _handleV3ServerChunk(dynamic args) {
+    final data = _parseArgs(args);
+    final handler = _v3ServerChunkHandler;
+    if (handler == null) return;
+    handler(data['token']?.toString() ?? '', data['data']?.toString() ?? '');
+  }
+
+  /// JS 侧 Promise 完成后用 sendMessage 主动通知，取代 UI 侧忙轮询。
+  void _handlePluginResult(dynamic args) {
+    final data = _parseArgs(args);
+    final id = data['id']?.toString() ?? '';
+    final completer = _pendingMethodResults.remove(id);
+    if (completer == null || completer.isCompleted) return;
+    final status = data['status']?.toString() ?? '';
+    final value = data['value']?.toString() ?? '';
+    if (status == 'rejected') {
+      completer.completeError(Exception(value));
+    } else {
+      completer.complete(value);
+    }
+  }
+
+  /// JS 调 sendMessage('syncWasm', json)，Dart 同步返回 JSON 字符串。
+  /// WASM 导出函数是同步 API，不能走 Promise 形式的 v2HostCall。
+  String _handleSyncWasm(dynamic args) {
+    try {
+      final handler = _syncWasmHandler;
+      if (handler == null) {
+        return jsonEncode(<String, dynamic>{
+          'error': '宿主未配置 WASM 同步桥',
+        });
+      }
+      return handler(jsonEncode(_parseArgs(args)));
+    } catch (e) {
+      return jsonEncode(<String, dynamic>{'error': e.toString()});
+    }
+  }
+
+  void _handleV2HostCall(dynamic args) {
+    try {
+      final data = _parseArgs(args);
+      final id = data['id']?.toString() ?? '';
+      final method = data['method']?.toString() ?? '';
+      final payload = data['data'] is Map
+          ? Map<String, dynamic>.from(data['data'])
+          : <String, dynamic>{};
+      final handler = _v2HostCallHandler;
+      if (handler == null) {
+        deliverV2HostResult(id, false, {'message': '宿主尚未接入 v2 能力桥'});
+        return;
+      }
+      handler(method, payload).then((value) {
+        deliverV2HostResult(id, true, value);
+      }).catchError((error) {
+        deliverV2HostResult(
+          id,
+          false,
+          {'message': error?.toString() ?? '未知错误'},
+        );
+      });
+    } catch (e) {
+      print('[JsEngine] v2HostCall 解析失败: $e');
+    }
+  }
+
+  /// 把异步宿主调用的结果投回 JS Promise。使用 Timer 避免在 sendMessage
+  /// 回调里重入 evaluate（部分 flutter_js 平台对此敏感）。
+  void deliverV2HostResult(String id, bool ok, Object? value) {
+    if (_runtimeFaulted) return;
+    Timer.run(() {
+      if (_runtimeFaulted) return;
+      final encoded = _encodeForJs(value);
+      evaluate('__mintV2HostResult(${_quoteJs(id)}, $ok, $encoded)');
+      _executePendingJob();
+    });
+  }
+
+  String _quoteJs(String value) {
+    final buffer = StringBuffer('"');
+    for (final codeUnit in value.codeUnits) {
+      if (codeUnit == 0x22) {
+        buffer.write('\\"');
+      } else if (codeUnit == 0x5C) {
+        buffer.write('\\\\');
+      } else if (codeUnit == 0x0A) {
+        buffer.write('\\n');
+      } else {
+        buffer.writeCharCode(codeUnit);
+      }
+    }
+    buffer.write('"');
+    return buffer.toString();
+  }
+
+  String _encodeForJs(Object? value) {
+    if (value == null) return 'null';
+    if (value is String) return _quoteJs(value);
+    if (value is bool) return value.toString();
+    if (value is num) return value.toString();
+    if (value is Map || value is Iterable) {
+      try {
+        return jsonEncode(value);
+      } catch (_) {
+        return 'null';
+      }
+    }
+    return _quoteJs(value.toString());
+  }
+
   Future<String?> callPluginMethod(
     String methodExpression, {
     Duration timeout = const Duration(seconds: 30),
   }) async {
-    try {
-      // 并发调用时毫秒时间戳可能重复，追加自增序号保证轮询变量唯一，
-      // 避免并行调用互相覆盖结果状态。
-      final resultVar =
-          '__pmr_${DateTime.now().millisecondsSinceEpoch}_${_resultVarSeq++}';
+    final resultId =
+        '__pmr_${DateTime.now().millisecondsSinceEpoch}_${_resultVarSeq++}';
+    final completer = Completer<String?>();
+    _pendingMethodResults[resultId] = completer;
 
-      final wrappedCode =
-          '''
-var $resultVar = { __status: 'pending', __value: null };
-try {
-  var __promise_$resultVar = $methodExpression;
-  if (__promise_$resultVar && typeof __promise_$resultVar === 'object' && typeof __promise_$resultVar.then === 'function') {
-    __promise_$resultVar.then(function(result) {
-      try {
-        $resultVar.__status = 'resolved';
-        $resultVar.__value = JSON.stringify(result);
-      } catch(e) {
-        $resultVar.__status = 'resolved';
-        $resultVar.__value = result != null ? String(result) : 'null';
-      }
-    }, function(error) {
-      $resultVar.__status = 'rejected';
-      $resultVar.__value = (error && error.message) ? error.message : String(error);
-    });
-  } else {
-    $resultVar.__status = 'resolved';
+    // Promise 完成时由 JS 主动 sendMessage 通知宿主，Dart 侧不再反复
+    // evaluate 轮询状态。多个并发调用共享同一个 8ms 微任务泵，UI 线程
+    // 的占用从 O(并发数) 降到 O(1)。
+    final wrappedCode =
+        '''
+(function () {
+  var __id = ${jsonEncode(resultId)};
+  function __done(status, value) {
     try {
-      $resultVar.__value = __promise_$resultVar != null ? JSON.stringify(__promise_$resultVar) : 'null';
-    } catch(e) {
-      $resultVar.__value = __promise_$resultVar != null ? String(__promise_$resultVar) : 'null';
-    }
+      sendMessage('pluginResult', JSON.stringify({
+        id: __id, status: status, value: value
+      }));
+    } catch (e) {}
   }
-} catch(e) {
-  $resultVar.__status = 'rejected';
-  $resultVar.__value = (e && e.message) ? e.message : String(e);
-}
+  try {
+    var __p = $methodExpression;
+    if (__p && typeof __p === 'object' && typeof __p.then === 'function') {
+      __p.then(function (result) {
+        var value;
+        try { value = result != null ? JSON.stringify(result) : 'null'; }
+        catch (e) { value = String(result); }
+        __done('resolved', value);
+      }, function (error) {
+        __done('rejected', (error && error.message) ? error.message : String(error));
+      });
+    } else {
+      var value;
+      try { value = __p != null ? JSON.stringify(__p) : 'null'; }
+      catch (e) { value = __p != null ? String(__p) : 'null'; }
+      __done('resolved', value);
+    }
+  } catch (e) {
+    __done('rejected', (e && e.message) ? e.message : String(e));
+  }
+})();
 ''';
 
+    try {
       final wrappedEvalResult = evaluate(wrappedCode);
       if (wrappedEvalResult.isError) {
-        // 方法表达式同步执行即失败（例如插件脚本递归过深触发 Dart 栈溢出），
-        // 直接抛错而不是空转轮询到超时。
-        print(
-          '[JsEngine] callPluginMethod 初始化失败: ${wrappedEvalResult.stringResult}',
-        );
         throw Exception(wrappedEvalResult.stringResult);
       }
+      // 同步 resolve 的情况需要立刻泵一次微任务，让 sendMessage 触发。
       _executePendingJob();
 
-      print('[JsEngine] callPluginMethod: 等待Promise解析... ($resultVar)');
-
-      final startTime = DateTime.now();
-      var pollCount = 0;
-      while (true) {
-        pollCount++;
-        _executePendingJob();
-
-        final statusResult = evaluate('$resultVar.__status');
-        if (statusResult.isError) {
-          throw Exception('插件 JS 运行时不可用: ${statusResult.stringResult}');
-        }
-        final status = statusResult.stringResult;
-
-        if (pollCount % 20 == 0) {
-          print(
-            '[JsEngine] callPluginMethod: 轮询 #$pollCount, status=$status, 已等待 ${DateTime.now().difference(startTime).inMilliseconds}ms',
-          );
-        }
-
-        if (status == 'resolved') {
-          final valueResult = evaluate('$resultVar.__value');
-          if (valueResult.isError) {
-            throw Exception('插件结果读取失败: ${valueResult.stringResult}');
-          }
-          final value = valueResult.stringResult;
-
-          evaluate('$resultVar = null');
-
-          print(
-            '[JsEngine] callPluginMethod: Promise已解析, 结果长度: ${value.length}',
-          );
-
-          if (value == 'null' || value == 'undefined' || value.isEmpty) {
-            return null;
-          }
-
-          if (value.startsWith('"') && value.endsWith('"')) {
-            try {
-              final decoded = jsonDecode(value);
-              if (decoded is String) return decoded;
-              if (decoded is List || decoded is Map) {
-                return jsonEncode(decoded);
-              }
-            } catch (_) {}
-          }
-
-          try {
-            jsonDecode(value);
-            return value;
-          } catch (_) {
-            return value;
-          }
-        }
-
-        if (status == 'rejected') {
-          final valueResult = evaluate('$resultVar.__value');
-          if (valueResult.isError) {
-            throw Exception('插件错误读取失败: ${valueResult.stringResult}');
-          }
-          final value = valueResult.stringResult;
-
-          evaluate('$resultVar = null');
-
-          print('[JsEngine] callPluginMethod: Promise被拒绝: $value');
-
-          if (value.isNotEmpty && value != 'null') {
-            throw Exception(value);
-          }
-          return null;
-        }
-
-        if (DateTime.now().difference(startTime) > timeout) {
-          evaluate('$resultVar = null');
-          print('[JsEngine] callPluginMethod: 超时 ($timeout)');
-          throw TimeoutException('Plugin method timed out after $timeout');
-        }
-
-        await Future.delayed(const Duration(milliseconds: 50));
+      final resolved = await completer.future.timeout(timeout);
+      final value = resolved ?? '';
+      if (value == 'null' || value == 'undefined' || value.isEmpty) {
+        return null;
       }
+
+      if (value.startsWith('"') && value.endsWith('"')) {
+        try {
+          final decoded = jsonDecode(value);
+          if (decoded is String) return decoded;
+          if (decoded is List || decoded is Map) return jsonEncode(decoded);
+        } catch (_) {}
+      }
+
+      try {
+        jsonDecode(value);
+        return value;
+      } catch (_) {
+        return value;
+      }
+    } on TimeoutException {
+      print('[JsEngine] callPluginMethod: 超时 ($timeout) $resultId');
+      throw TimeoutException('Plugin method timed out after $timeout');
     } catch (e) {
       print('[JsEngine] Error calling plugin method: $e');
       rethrow;
+    } finally {
+      _pendingMethodResults.remove(resultId);
     }
   }
 
@@ -1452,6 +1771,14 @@ try {
   }
 
   void dispose() {
+    _microtaskPump?.cancel();
+    _microtaskPump = null;
+    for (final pending in _pendingMethodResults.values) {
+      if (!pending.isCompleted) {
+        pending.completeError(StateError('JS 引擎已释放'));
+      }
+    }
+    _pendingMethodResults.clear();
     for (final timer in _timers.values) {
       timer.cancel();
     }

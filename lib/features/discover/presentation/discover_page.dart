@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:permission_handler/permission_handler.dart';
+import '../../../core/constants/app_routes.dart';
 import '../../../core/l10n/l10n.dart';
 import '../../../core/theme/app_spacing.dart';
 import '../../../core/theme/theme_provider.dart';
@@ -12,6 +13,7 @@ import '../application/discover_providers.dart';
 import '../domain/models/playlist.dart';
 import '../domain/models/leaderboard.dart';
 import '../../plugin/domain/plugin_types.dart';
+import '../../settings/application/plugin_providers.dart';
 import '../../settings/application/settings_providers.dart';
 
 class DiscoverPage extends ConsumerStatefulWidget {
@@ -24,7 +26,6 @@ class DiscoverPage extends ConsumerStatefulWidget {
 class _DiscoverPageState extends ConsumerState<DiscoverPage> {
   final ScrollController _scrollController = ScrollController();
   final GlobalKey _sourceButtonKey = GlobalKey();
-  bool _hasInitialized = false;
 
   @override
   void initState() {
@@ -96,24 +97,6 @@ class _DiscoverPageState extends ConsumerState<DiscoverPage> {
         });
       }
     });
-
-    // 初始化歌单
-    if (!_hasInitialized) {
-      _hasInitialized = true;
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) {
-          final currentSourceId = ref.read(discoverSourceIdProvider);
-          ref
-              .read(categoryPlaylistsProvider.notifier)
-              .fetchPlaylists(
-                sortId: 'hot',
-                tagId: '',
-                sourceId: currentSourceId,
-                reset: true,
-              );
-        }
-      });
-    }
 
     return Scaffold(
       backgroundColor: colors.background,
@@ -285,6 +268,12 @@ class _DiscoverPageState extends ConsumerState<DiscoverPage> {
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
       color: colors.surface,
       elevation: 8,
+      // 与 CeruMusic 一致：卡片高度上限约 5 行，音源过多时在卡片内滚动
+      constraints: const BoxConstraints(
+        minWidth: 160,
+        maxWidth: 240,
+        maxHeight: 220,
+      ),
       items: sources.map((source) {
         return PopupMenuItem<String>(
           value: source.id,
@@ -298,6 +287,8 @@ class _DiscoverPageState extends ConsumerState<DiscoverPage> {
               Expanded(
                 child: Text(
                   source.name,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
                   style: TextStyle(
                     fontSize: 13,
                     color: source.id == currentSourceId
@@ -429,6 +420,37 @@ class _DiscoverPageState extends ConsumerState<DiscoverPage> {
             ),
           ),
         );
+      case 'qs':
+      case 'qsvip':
+        return Container(
+          width: size,
+          height: size,
+          decoration: const BoxDecoration(
+            color: Color(0xFF12B7F5),
+            shape: BoxShape.circle,
+          ),
+          child: Center(
+            child: Text(
+              '汽',
+              style: TextStyle(
+                color: Colors.white,
+                fontSize: size * 0.55,
+                fontWeight: FontWeight.bold,
+              ),
+            ),
+          ),
+        );
+      case 'mix':
+      case 'all':
+        return Container(
+          width: size,
+          height: size,
+          decoration: const BoxDecoration(
+            color: Color(0xFF6366F1),
+            shape: BoxShape.circle,
+          ),
+          child: Icon(Icons.auto_awesome, size: size * 0.6, color: Colors.white),
+        );
       default:
         return Icon(Icons.music_note, size: size, color: Colors.grey);
     }
@@ -463,12 +485,62 @@ class _DiscoverPageState extends ConsumerState<DiscoverPage> {
     );
   }
 
+  /// 只在插件列表已加载完成且确实为空时显示引导，
+  /// 避免首次初始化尚未读完本地插件数据时误报。
+  bool _noPluginsInstalled() =>
+      ref.watch(pluginsProvider).valueOrNull?.isEmpty ?? false;
+
+  Widget _buildNoPluginPrompt(ThemeColors colors) {
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: AppSpacing.lg),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(Icons.extension_outlined, size: 48, color: colors.textHint),
+            const SizedBox(height: AppSpacing.md),
+            Text(
+              context.tr('请先添加插件'),
+              style: TextStyle(fontSize: 15, color: colors.textPrimary),
+            ),
+            const SizedBox(height: AppSpacing.sm),
+            Text(
+              context.tr('发现页的歌单和榜单来自插件。\n'
+                  '洛雪格式插件需要先添加「洛雪兼容环境」插件，再导入洛雪音源。'),
+              textAlign: TextAlign.center,
+              style: TextStyle(
+                fontSize: 12,
+                color: colors.textHint,
+                height: 1.5,
+              ),
+            ),
+            const SizedBox(height: AppSpacing.lg),
+            FilledButton.icon(
+              onPressed: () async {
+                await context.push(AppRoutes.pluginManagement);
+                if (!mounted) return;
+                // 安装插件后返回发现页时重新取数，避免继续展示旧的空列表。
+                ref.invalidate(categoryPlaylistsProvider);
+                ref.invalidate(leaderboardsProvider);
+                ref.invalidate(playlistTagsProvider);
+                ref.invalidate(hotPlaylistTagsProvider);
+              },
+              icon: const Icon(Icons.add, size: 18),
+              label: Text(context.tr('前往添加插件')),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   Widget _buildPlaylistsTab(ThemeColors colors) {
     final tagsAsync = ref.watch(playlistTagsProvider);
     final hotTagsAsync = ref.watch(hotPlaylistTagsProvider);
     final activeTagId = ref.watch(activeTagIdProvider);
     final activeCategoryName = ref.watch(activeCategoryNameProvider);
     final playlistsAsync = ref.watch(categoryPlaylistsProvider);
+    final noPlugins = _noPluginsInstalled();
 
     return Column(
       children: [
@@ -484,6 +556,7 @@ class _DiscoverPageState extends ConsumerState<DiscoverPage> {
           child: playlistsAsync.when(
             data: (playlists) {
               if (playlists.isEmpty) {
+                if (noPlugins) return _buildNoPluginPrompt(colors);
                 return Center(
                   child: Column(
                     mainAxisSize: MainAxisSize.min,
@@ -516,7 +589,26 @@ class _DiscoverPageState extends ConsumerState<DiscoverPage> {
               }
               return _buildPlaylistGrid(colors, playlists);
             },
-            loading: () => const Center(child: CircularProgressIndicator()),
+            loading: () {
+              // 兜底：若 state 处于 loading 但没有在途请求（例如 notifier 被
+              // 重建、或旧请求被 generation 丢弃），补拉一次避免永久转圈。
+              if (!ref.read(categoryPlaylistsProvider.notifier).loadingMore) {
+                WidgetsBinding.instance.addPostFrameCallback((_) {
+                  if (!mounted) return;
+                  final notifier = ref.read(categoryPlaylistsProvider.notifier);
+                  if (!notifier.loadingMore &&
+                      ref.read(categoryPlaylistsProvider).isLoading) {
+                    notifier.fetchPlaylists(
+                      sortId: 'hot',
+                      tagId: ref.read(activeTagIdProvider),
+                      sourceId: ref.read(discoverSourceIdProvider),
+                      reset: true,
+                    );
+                  }
+                });
+              }
+              return const Center(child: CircularProgressIndicator());
+            },
             error: (_, __) => Center(
               child: Column(
                 mainAxisSize: MainAxisSize.min,
@@ -918,10 +1010,7 @@ class _DiscoverPageState extends ConsumerState<DiscoverPage> {
                     overflow: TextOverflow.ellipsis,
                   ),
                   const SizedBox(height: 2),
-                  Text(
-                    context.tr('${playlist.songCount}首歌曲'),
-                    style: TextStyle(fontSize: 11, color: colors.textHint),
-                  ),
+                  _buildSongCountLabel(context, colors, playlist),
                 ],
               ),
             ),
@@ -931,12 +1020,45 @@ class _DiscoverPageState extends ConsumerState<DiscoverPage> {
     );
   }
 
+  /// 歌单卡片下方的「N 首歌曲」。
+  ///
+  /// 酷狗、咪咕的歌单列表接口本身不返回歌曲数，插件解析出来就是 0，
+  /// 直接显示会变成误导性的「0 首歌曲」。这里在卡片真正渲染时按需向插件
+  /// 要一次歌单详情（响应里的 totalEstimate 即准确歌曲数），
+  /// 只有滑进视口的卡片才会发请求。
+  Widget _buildSongCountLabel(
+    BuildContext context,
+    ThemeColors colors,
+    Playlist playlist,
+  ) {
+    final style = TextStyle(fontSize: 11, color: colors.textHint);
+    if (playlist.songCount > 0) {
+      return Text(context.tr('${playlist.songCount}首歌曲'), style: style);
+    }
+    return FutureBuilder<int?>(
+      future: ref.read(musicSourceManagerProvider).getPlaylistSongCount(
+            playlist.id,
+            sourceId: playlist.source,
+          ),
+      builder: (context, snapshot) {
+        final count = snapshot.data;
+        if (count == null || count <= 0) {
+          // 数量未知时留空，而不是显示错误的「0 首歌曲」。
+          return const SizedBox(height: 14, width: double.infinity);
+        }
+        return Text(context.tr('${count}首歌曲'), style: style);
+      },
+    );
+  }
+
   Widget _buildLeaderboardsTab(ThemeColors colors) {
     final leaderboardsAsync = ref.watch(leaderboardsProvider);
+    final noPlugins = _noPluginsInstalled();
 
     return leaderboardsAsync.when(
       data: (leaderboards) {
         if (leaderboards.isEmpty) {
+          if (noPlugins) return _buildNoPluginPrompt(colors);
           return Center(
             child: Column(
               mainAxisSize: MainAxisSize.min,

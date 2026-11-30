@@ -6,6 +6,8 @@ import '../../../core/l10n/l10n.dart';
 import 'package:file_picker/file_picker.dart';
 import '../data/audio_processor.dart';
 import '../data/audio_fingerprint_service.dart';
+import '../../plugin/application/music_source_manager.dart';
+import '../../plugin/application/plugin_providers.dart';
 import '../data/recognize_repository.dart';
 import '../domain/models/recognize_result.dart';
 
@@ -61,7 +63,7 @@ class RecognizeState {
 class RecognizeNotifier extends StateNotifier<RecognizeState> {
   final AudioProcessor _processor = AudioProcessor();
   final AudioFingerprintService _afpService = AudioFingerprintService();
-  final RecognizeRepository _repository = RecognizeRepository();
+  final RecognizeRepository _repository;
   StreamSubscription? _recordSub;
   Timer? _timer;
   bool _active = false;
@@ -72,7 +74,9 @@ class RecognizeNotifier extends StateNotifier<RecognizeState> {
   static const int _maxDuration = 15;
   static const int _sliceDurationMs = 3000;
 
-  RecognizeNotifier() : super(const RecognizeState());
+  RecognizeNotifier({required MusicSourceManager manager})
+      : _repository = RecognizeRepository(manager),
+        super(const RecognizeState());
 
   Future<bool> requestPermission() async {
     state = state.copyWith(status: RecognizeStatus.initializing);
@@ -508,5 +512,7 @@ class RecognizeNotifier extends StateNotifier<RecognizeState> {
 
 final recognizeProvider =
     StateNotifierProvider<RecognizeNotifier, RecognizeState>((ref) {
-      return RecognizeNotifier();
+      return RecognizeNotifier(
+        manager: ref.read(musicSourceManagerProvider),
+      );
     });

@@ -1,23 +1,34 @@
 import 'dart:async';
+import 'dart:collection';
 
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
-import 'package:url_launcher/url_launcher.dart';
+import 'package:file_picker/file_picker.dart';
+import 'dart:io';
+
 import '../../../../core/l10n/l10n.dart';
 import '../../../../core/theme/app_spacing.dart';
 import '../../../../core/theme/theme_provider.dart';
 import '../application/plugin_providers.dart';
-import '../data/plugin_repository.dart';
 import '../domain/models/plugin_info.dart';
-import 'plugin_test_dialog.dart';
+import '../../plugin/domain/v2/v2_models.dart';
+import '../../plugin/application/v2/v2_plugin_service.dart';
+import '../../plugin/application/plugin_providers.dart' as app;
+import '../../plugin/data/v3/v3_artifact_reader.dart';
+import '../../plugin/data/v2/plugin_artifact_reader.dart';
+import '../../plugin/presentation/plugin_surface_dialog.dart';
+import '../../plugin/data/v2/v2_plugin_host.dart';
+import '../data/plugin_repository.dart' show PluginUpdateResult;
+import 'ceru_market_sheet.dart';
+import 'update_dialog.dart';
 
+/// 插件管理页（复刻 CeruMusic v2 的「插件管理 / 能力分配」双标签设计）。
 class PluginManagementPage extends ConsumerStatefulWidget {
-  const PluginManagementPage({super.key});
+  /// true：作为「设置 → 插件管理」标签页的内容嵌入，不显示独立 Scaffold/返回键。
+  final bool embedded;
+  const PluginManagementPage({super.key, this.embedded = false});
 
-  /// 把插件加载/操作异常转成用户可读的提示，避免直接展示晦涩的
-  /// "Stack Overflow" 原始错误文本（大型洛雪插件脚本递归过深时常见）。
   static String pluginErrorMessage(Object error) {
     final text = error.toString().replaceFirst('Exception: ', '');
     if (text.contains('Stack Overflow') || text.contains('stack overflow')) {
@@ -31,264 +42,136 @@ class PluginManagementPage extends ConsumerStatefulWidget {
       _PluginManagementPageState();
 }
 
-class _PluginManagementPageState extends ConsumerState<PluginManagementPage> {
-  bool _isCheckingUpdates = false;
-  StreamSubscription<Map<String, dynamic>>? _updateNoticeSubscription;
+class _PluginManagementPageState extends ConsumerState<PluginManagementPage>
+    with SingleTickerProviderStateMixin {
+  late final TabController _tabs;
+  final _search = TextEditingController();
+  String _filter = 'all';
+  StreamSubscription<Map<String, dynamic>>? _noticeSubscription;
+
+  bool _refreshing = false;
+  final Queue<_PluginUpdatePrompt> _updatePromptQueue = Queue();
+  final Set<String> _queuedUpdatePluginIds = <String>{};
+  bool _showingUpdatePrompt = false;
 
   @override
   void initState() {
     super.initState();
-    // Subscribe to plugin-initiated update notices (from lx.send('updateAlert')).
-    _subscribeToUpdateNotices();
-    // Auto-check for updates when the page loads
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      _checkAllUpdates();
+    _tabs = TabController(length: 2, vsync: this);
+
+    final pluginService = ref.read(pluginServiceProvider);
+    // 页面打开前到达的更新通知保存在缓冲区里，补进 CeruMusic 风格的队列。
+    for (final notice in pluginService.getBufferedUpdateNotices()) {
+      _enqueueUpdatePrompt(_PluginUpdatePrompt.fromNotice(notice));
+    }
+    pluginService.clearAllBufferedUpdateNotices();
+
+    _noticeSubscription = pluginService.updateNoticeStream.listen((notice) {
+      if (!mounted) return;
+      _enqueueUpdatePrompt(_PluginUpdatePrompt.fromNotice(notice));
     });
   }
 
   @override
   void dispose() {
-    _updateNoticeSubscription?.cancel();
+    _noticeSubscription?.cancel();
+    _tabs.dispose();
+    _search.dispose();
     super.dispose();
-  }
-
-  void _subscribeToUpdateNotices() {
-    final pluginService = ref.read(pluginServiceProvider);
-    _updateNoticeSubscription = pluginService.updateNoticeStream.listen((notice) {
-      if (!mounted) return;
-      final pluginName = notice['pluginName'] as String? ?? tr('未知插件');
-      final pluginVersion = notice['pluginVersion'] as String? ?? '';
-      final pluginId = notice['pluginId'] as String? ?? '';
-      final data = notice['data'];
-      String log = '';
-      String? updateUrl;
-      if (data is Map) {
-        log = data['log']?.toString() ?? '';
-        updateUrl = data['updateUrl']?.toString();
-      } else if (data is String) {
-        log = data;
-      }
-
-      // Store the notice in the provider so the UI can show update badges.
-      final existing = ref.read(pluginScriptUpdateNoticesProvider);
-      if (!existing.any((n) => n['pluginId'] == pluginId)) {
-        ref.read(pluginScriptUpdateNoticesProvider.notifier).state = [
-          ...existing,
-          notice,
-        ];
-      }
-
-      _showPluginUpdateNoticeDialog(
-        pluginName: pluginName,
-        pluginVersion: pluginVersion,
-        log: log,
-        updateUrl: updateUrl,
-      );
-    });
-  }
-
-  void _showPluginUpdateNoticeDialog({
-    required String pluginName,
-    required String pluginVersion,
-    required String log,
-    String? updateUrl,
-  }) {
-    final colors = ref.read(themeColorsProvider);
-    showDialog(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        backgroundColor: colors.surface,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(AppRadius.lg),
-        ),
-        title: Row(
-          children: [
-            const Icon(Icons.system_update, color: Color(0xFF4CAF50), size: 24),
-            const SizedBox(width: AppSpacing.sm),
-            Text(
-              ctx.tr('插件更新'),
-              style: TextStyle(color: colors.textPrimary, fontSize: 16),
-            ),
-          ],
-        ),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Container(
-              padding: const EdgeInsets.all(AppSpacing.md),
-              decoration: BoxDecoration(
-                color: colors.surfaceVariant,
-                borderRadius: BorderRadius.circular(AppRadius.md),
-              ),
-              child: Row(
-                children: [
-                  Icon(Icons.extension, color: colors.primary, size: 20),
-                  const SizedBox(width: AppSpacing.sm),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          pluginName,
-                          style: TextStyle(
-                            fontSize: 14,
-                            fontWeight: FontWeight.w500,
-                            color: colors.textPrimary,
-                          ),
-                        ),
-                        Text(
-                          ctx.tr('当前版本 v$pluginVersion'),
-                          style: TextStyle(
-                            fontSize: 12,
-                            color: colors.textHint,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ],
-              ),
-            ),
-            if (log.isNotEmpty) ...[
-              const SizedBox(height: AppSpacing.md),
-              Text(
-                log,
-                style: TextStyle(color: colors.textSecondary, fontSize: 14),
-              ),
-            ],
-          ],
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: Text(ctx.tr('关闭'), style: TextStyle(color: colors.textHint)),
-          ),
-          if (updateUrl != null && updateUrl.isNotEmpty)
-            TextButton(
-              onPressed: () {
-                Navigator.pop(ctx);
-                _openUpdateUrl(updateUrl);
-              },
-              child: Text(
-                ctx.tr('前往更新'),
-                style: const TextStyle(
-                  color: Color(0xFF4CAF50),
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
-            ),
-        ],
-      ),
-    );
-  }
-
-  void _openUpdateUrl(String url) async {
-    try {
-      await launchUrl(Uri.parse(url));
-    } catch (e) {
-      debugPrint('Failed to open update URL: $e');
-    }
-  }
-
-  Future<void> _checkAllUpdates() async {
-    if (_isCheckingUpdates) return;
-    setState(() => _isCheckingUpdates = true);
-    try {
-      await ref.read(pluginsProvider.notifier).checkForUpdates();
-    } catch (e) {
-      // Silently handle update check errors
-      debugPrint('Plugin update check failed: $e');
-    } finally {
-      if (mounted) setState(() => _isCheckingUpdates = false);
-    }
-
-    // Show any pending plugin-initiated update notices that arrived
-    // during plugin initialization (before this page was opened).
-    _showPendingPluginUpdateNotices();
-  }
-
-  void _showPendingPluginUpdateNotices() {
-    // Retrieve buffered notices that arrived during plugin initialization
-    // (before this page was opened). After showing, clear the buffer so
-    // the dialog is only shown once per app session — repeated opens of
-    // the page won't re-trigger the update alert.
-    final pluginService = ref.read(pluginServiceProvider);
-    final pending = pluginService.getBufferedUpdateNotices();
-    if (pending.isEmpty) return;
-    debugPrint('[PluginManagementPage] Showing ${pending.length} buffered update notices');
-    // Clear buffer immediately to prevent re-showing on subsequent visits.
-    pluginService.clearAllBufferedUpdateNotices();
-    // Show dialogs sequentially with a small delay between each.
-    for (final notice in pending) {
-      final pluginName = notice['pluginName'] as String? ?? tr('未知插件');
-      final pluginVersion = notice['pluginVersion'] as String? ?? '';
-      final data = notice['data'];
-      String log = '';
-      String? updateUrl;
-      if (data is Map) {
-        log = data['log']?.toString() ?? '';
-        updateUrl = data['updateUrl']?.toString();
-      } else if (data is String) {
-        log = data;
-      }
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) {
-          _showPluginUpdateNoticeDialog(
-            pluginName: pluginName,
-            pluginVersion: pluginVersion,
-            log: log,
-            updateUrl: updateUrl,
-          );
-        }
-      });
-    }
   }
 
   @override
   Widget build(BuildContext context) {
     final colors = ref.watch(themeColorsProvider);
+    ref.watch(pluginInitializedProvider);
+    ref.watch(v2PluginInitializedProvider);
     final pluginsAsync = ref.watch(pluginsProvider);
-    final updateResults = ref.watch(pluginUpdateResultsProvider);
-    final scriptNotices = ref.watch(pluginScriptUpdateNoticesProvider);
 
-    // Merge script-initiated update notices into the update results so
-    // plugin cards show update badges for ALL plugin types (lx and cr).
-    final mergedResults = List<PluginUpdateResult>.from(updateResults);
-    for (final notice in scriptNotices) {
-      final pluginId = notice['pluginId'] as String? ?? '';
-      // Skip if already detected by the manual check.
-      if (mergedResults.any((r) => r.plugin.id == pluginId && r.available)) continue;
-      final pluginName = notice['pluginName'] as String? ?? '';
-      final pluginVersion = notice['pluginVersion'] as String? ?? '';
-      final data = notice['data'];
-      String log = '';
-      String? updateUrl;
-      if (data is Map) {
-        log = data['log']?.toString() ?? '';
-        updateUrl = data['updateUrl']?.toString();
-      } else if (data is String) {
-        log = data;
-      }
-      // Find the matching PluginInfo from the loaded plugins list.
-      final pluginInfo = pluginsAsync.valueOrNull
-          ?.where((p) => p.id == pluginId)
-          .firstOrNull;
-      if (pluginInfo != null && log.isNotEmpty) {
-        // Use updateUrl from the script notice if available, fallback to plugin's stored URL.
-        final effectiveUpdateUrl = updateUrl?.isNotEmpty == true
-            ? updateUrl
-            : pluginInfo.updateUrl;
-        if (effectiveUpdateUrl != null && effectiveUpdateUrl.isNotEmpty) {
-          mergedResults.add(PluginUpdateResult(
-            plugin: pluginInfo,
-            available: true,
-            remoteVersion: pluginVersion.isNotEmpty ? pluginVersion : 'latest',
-            remoteCode: log,
-            updateUrl: effectiveUpdateUrl,
-          ));
-        }
-      }
+    final tabBar = TabBar(
+      controller: _tabs,
+      indicatorSize: TabBarIndicatorSize.label,
+      indicatorColor: colors.primary,
+      labelColor: colors.primary,
+      unselectedLabelColor: colors.textHint,
+      labelStyle: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
+      labelPadding: const EdgeInsets.symmetric(horizontal: 10),
+      tabs: [
+        Tab(text: context.tr('插件管理')),
+        Tab(text: context.tr('能力分配')),
+      ],
+    );
+    final addButton = FilledButton.icon(
+      style: FilledButton.styleFrom(
+        padding: const EdgeInsets.symmetric(horizontal: 12),
+        minimumSize: const Size(0, 36),
+        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+      ),
+      icon: const Icon(Icons.add, size: 16),
+      label: Text(context.tr('添加插件'),
+          style: const TextStyle(fontSize: 12)),
+      onPressed: () async {
+        // 安装兼容环境后 pluginsProvider 会异步重载，直接取 value 可能拿到
+        // 旧列表（此时下拉里就没有「洛雪格式」）。打开弹窗时重新读取最新值。
+        final latest = await ref.read(pluginsProvider.future).catchError(
+          (_) => pluginsAsync.value ?? const <PluginInfo>[],
+        );
+        if (!context.mounted) return;
+        await _showAddPluginDialog(
+          colors,
+          latest,
+          ref.read(pluginServiceProvider).v2,
+        );
+      },
+    );
+    final refreshButton = IconButton(
+      icon: _refreshing
+          ? SizedBox(
+              width: 16,
+              height: 16,
+              child: CircularProgressIndicator(
+                strokeWidth: 2,
+                color: colors.primary,
+              ),
+            )
+          : Icon(Icons.refresh, color: colors.primary),
+      tooltip: context.tr('刷新'),
+      onPressed: _refreshing ? null : _handleRefresh,
+    );
+    final tabView = TabBarView(
+      controller: _tabs,
+      children: [
+        pluginsAsync.when(
+          data: (plugins) => _buildInstalledTab(colors, plugins),
+          loading: () => const Center(child: CircularProgressIndicator()),
+          error: (error, _) => Center(
+            child: Text(
+              context.tr('加载失败: ${PluginManagementPage.pluginErrorMessage(error)}'),
+              style: TextStyle(color: colors.textHint),
+            ),
+          ),
+        ),
+        _buildRoutingTab(colors),
+      ],
+    );
+
+    if (widget.embedded) {
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: AppSpacing.md),
+            child: Row(
+              children: [
+                Expanded(child: tabBar),
+                const SizedBox(width: 6),
+                addButton,
+                refreshButton,
+              ],
+            ),
+          ),
+          Expanded(child: tabView),
+        ],
+      );
     }
 
     return Scaffold(
@@ -300,1128 +183,1906 @@ class _PluginManagementPageState extends ConsumerState<PluginManagementPage> {
           icon: Icon(Icons.arrow_back, color: colors.textPrimary),
           onPressed: () => context.pop(),
         ),
-        title: Text(
-          context.tr('插件管理'),
-          style: TextStyle(
-            color: colors.textPrimary,
-            fontSize: 18,
-            fontWeight: FontWeight.w600,
-          ),
-        ),
-        actions: [
-          if (_isCheckingUpdates)
-            const Padding(
-              padding: EdgeInsets.all(12.0),
-              child: SizedBox(
-                width: 20,
-                height: 20,
-                child: CircularProgressIndicator(strokeWidth: 2),
-              ),
-            )
-          else
-            IconButton(
-              icon: Icon(Icons.refresh, color: colors.primary),
-              onPressed: _checkAllUpdates,
-              tooltip: context.tr('检查更新'),
-            ),
-          IconButton(
-            icon: Icon(Icons.add, color: colors.primary),
-            onPressed: () => _showAddPluginSheet(colors),
-          ),
-        ],
+        title: tabBar,
+        actions: [addButton, refreshButton],
       ),
-      body: pluginsAsync.when(
-        data: (plugins) => plugins.isEmpty
-            ? _buildEmptyState(colors)
-            :              ListView.builder(
-                padding: const EdgeInsets.all(AppSpacing.lg),
-                itemCount: plugins.length,
-                itemBuilder: (context, index) => _buildPluginCard(
-                  colors,
-                  plugins[index],
-                  mergedResults,
-                ),
-              ),
-        loading: () => const Center(child: CircularProgressIndicator()),
-        error: (e, _) => Center(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(Icons.error_outline, size: 48, color: colors.textHint),
-              const SizedBox(height: AppSpacing.md),
-              Text(context.tr('加载失败'), style: TextStyle(color: colors.textHint)),
-              const SizedBox(height: AppSpacing.sm),
-              TextButton(
-                onPressed: () => ref.invalidate(pluginsProvider),
-                child: Text(context.tr('重试'), style: TextStyle(color: colors.primary)),
-              ),
-            ],
-          ),
-        ),
-      ),
+      body: tabView,
     );
   }
 
-  Widget _buildEmptyState(ThemeColors colors) {
+  // ---------------------------------------------------------------------------
+  // 标签 1：插件管理
+  // ---------------------------------------------------------------------------
+
+  Widget _buildInstalledTab(ThemeColors colors, List<PluginInfo> plugins) {
+    final v2 = ref.read(pluginServiceProvider).v2;
+    final rows = _buildRows(plugins, v2);
+    final running = rows.where((r) => r.enabled).length;
+
+    final query = _search.text.trim().toLowerCase();
+    final filtered = rows.where((row) {
+      if (_filter == 'enabled' && !row.enabled) return false;
+      if (_filter == 'disabled' && row.enabled) return false;
+      if (query.isEmpty) return true;
+      return row.name.toLowerCase().contains(query) ||
+          row.author.toLowerCase().contains(query) ||
+          row.sources.any((s) => s.name.toLowerCase().contains(query));
+    }).toList();
+
+    return Column(
+      children: [
+        // 状态摘要（标题已放到顶部标签栏，不再重复"插件管理"四字）
+        Padding(
+          padding: const EdgeInsets.fromLTRB(
+              AppSpacing.lg, AppSpacing.md, AppSpacing.lg, AppSpacing.sm),
+          child: Align(
+            alignment: Alignment.centerLeft,
+            child: Text(
+              context.tr('已安装 ${rows.length} 个插件 · $running 个运行中'),
+              style: TextStyle(fontSize: 12, color: colors.textHint),
+            ),
+          ),
+        ),
+        // 过滤器移到搜索框上方
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: AppSpacing.lg),
+          child: Wrap(
+            spacing: 6,
+            children: [
+              for (final entry in {
+                    'all': context.tr('全部 ${rows.length}'),
+                    'enabled': context.tr('运行中 $running'),
+                    'disabled': context.tr('未使用 ${rows.length - running}'),
+                  }.entries)
+                ChoiceChip(
+                  label: Text(entry.value,
+                      style: TextStyle(
+                          fontSize: 12,
+                          color: _filter == entry.key
+                              ? colors.textOnPrimary
+                              : colors.textSecondary)),
+                  selected: _filter == entry.key,
+                  onSelected: (_) => setState(() => _filter = entry.key),
+                  showCheckmark: false,
+                  selectedColor: colors.primary,
+                  backgroundColor: colors.surface,
+                  side: BorderSide(color: colors.surfaceVariant),
+                  visualDensity: VisualDensity.compact,
+                  materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 10),
+        // 搜索框（单一填充式输入，去掉多余的嵌套外框）
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: AppSpacing.lg),
+          child: SizedBox(
+            height: 40,
+            child: TextField(
+              controller: _search,
+              onChanged: (_) => setState(() {}),
+              style: TextStyle(fontSize: 13, color: colors.textPrimary),
+              decoration: InputDecoration(
+                hintText: context.tr('搜索插件名称、作者或平台'),
+                hintStyle: TextStyle(fontSize: 13, color: colors.textHint),
+                prefixIcon: Icon(Icons.search, size: 18, color: colors.textHint),
+                filled: true,
+                fillColor: colors.surfaceVariant,
+                contentPadding: const EdgeInsets.symmetric(horizontal: 12),
+                border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(10),
+                  borderSide: BorderSide.none,
+                ),
+              ),
+            ),
+          ),
+        ),
+        const SizedBox(height: 8),
+        Expanded(
+          child: filtered.isEmpty
+              ? _buildEmpty(colors, rows.isEmpty, query.isNotEmpty)
+              : ListView.builder(
+                  padding: const EdgeInsets.fromLTRB(
+                      AppSpacing.lg, 4, AppSpacing.lg, AppSpacing.lg),
+                  itemCount: filtered.length,
+                  itemBuilder: (context, index) =>
+                      _buildCard(colors, filtered[index], v2),
+                ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildEmpty(ThemeColors colors, bool noPlugins, bool filtered) {
     return Center(
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
-          Container(
-            width: 80,
-            height: 80,
-            decoration: BoxDecoration(
-              color: colors.primary.withValues(alpha: 0.1),
-              borderRadius: BorderRadius.circular(20),
-            ),
-            child: Icon(
-              Icons.extension,
-              size: 40,
-              color: colors.primary.withValues(alpha: 0.5),
-            ),
+          Icon(
+            filtered ? Icons.search_off : Icons.extension,
+            size: 48,
+            color: colors.textHint,
           ),
-          const SizedBox(height: AppSpacing.lg),
+          const SizedBox(height: AppSpacing.md),
           Text(
-            context.tr('暂无插件'),
-            style: TextStyle(
-              fontSize: 16,
-              fontWeight: FontWeight.w500,
-              color: colors.textPrimary,
-            ),
+            filtered
+                ? context.tr('没有匹配的插件')
+                : context.tr('暂无已安装的插件'),
+            style: TextStyle(fontSize: 15, color: colors.textPrimary),
           ),
           const SizedBox(height: AppSpacing.sm),
           Text(
-            context.tr('点击右上角 + 添加音源插件'),
-            style: TextStyle(fontSize: 13, color: colors.textHint),
+            filtered
+                ? context.tr('请调整搜索词或筛选条件')
+                : context.tr('点击右上角「添加插件」来安装新插件'),
+            style: TextStyle(fontSize: 12, color: colors.textHint),
           ),
-          const SizedBox(height: AppSpacing.lg),
-          GestureDetector(
-            onTap: () => _showAddPluginSheet(colors),
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 10),
-              decoration: BoxDecoration(
-                color: colors.primary,
-                borderRadius: BorderRadius.circular(AppRadius.full),
-              ),
-              child: Text(
-                context.tr('添加插件'),
-                style: TextStyle(
-                  fontSize: 14,
-                  fontWeight: FontWeight.w500,
-                  color: colors.textOnPrimary,
-                ),
-              ),
+          if (filtered)
+            TextButton(
+              onPressed: () {
+                _search.clear();
+                setState(() => _filter = 'all');
+              },
+              child: Text(context.tr('清除筛选')),
             ),
-          ),
         ],
       ),
     );
   }
 
-  Widget _buildPluginCard(
-    ThemeColors colors,
-    PluginInfo plugin,
-    List<PluginUpdateResult> updateResults,
-  ) {
-    final typeLabel = plugin.type == 'lx' ? '洛雪' : '澜音';
-    final typeColor = plugin.type == 'lx'
-        ? const Color(0xFF4FC3F7)
-        : const Color(0xFFCE93D8);
+  // ---------------------------------------------------------------------------
+  // 卡片
+  // ---------------------------------------------------------------------------
 
-    // Find update result for this plugin
-    final updateResult = updateResults
-        .where((r) => r.plugin.id == plugin.id && r.available)
-        .firstOrNull;
+  List<_PluginRow> _buildRows(List<PluginInfo> plugins, V2PluginService v2) {
+    final rows = <_PluginRow>[];
+    final v3 = ref.read(app.v3PluginServiceProvider);
+    for (final plugin in plugins.where((p) => p.isCeruPlugin)) {
+      final pluginId = plugin.manifestId ?? plugin.id;
+      final errors = plugin.isV3 ? v3.activationErrors : v2.activationErrors;
+      rows.add(
+        _PluginRow(
+          key: pluginId,
+          pluginId: pluginId,
+          plugin: plugin,
+          name: plugin.name,
+          version: plugin.version,
+          author: plugin.author,
+          description: plugin.description,
+          sources: plugin.supportedSources,
+          enabled: plugin.isEnabled && errors[pluginId] == null,
+          error: errors[pluginId],
+          runtime: plugin.isV3 ? 'v3' : 'v2',
+        ),
+      );
+      if (plugin.isCompatEnvironment) {
+        // Guest 列表按插件运行时取：v2 兼容环境与 v3 兼容环境各自管理。
+        final guests = plugin.isV3
+            ? v3.listGuests(pluginId)
+            : v2.listGuests(pluginId);
+        for (final guest in guests) {
+          final adapter = plugin.guestAdapters
+              .where((a) => a.id == guest.adapterId)
+              .firstOrNull;
+          rows.add(
+            _PluginRow(
+              key: '$pluginId:guest:${guest.id}',
+              pluginId: pluginId,
+              // 必须带上父插件：Guest 的「使用/关闭」「卸载」要按父插件的
+              // 运行时（v2 / v3）路由到各自的 GuestStore。以前这里是 null，
+              // v3 兼容环境的洛雪音源全部被当成 v2 处理，按钮点了没反应。
+              plugin: plugin,
+              guest: guest,
+              adapter: adapter,
+              name: guest.name,
+              version: guest.version,
+              author: guest.author ?? '',
+              description: context.tr('提供歌曲播放地址，搜索、歌单和歌词由兼容环境提供。'),
+              sources: guest.providers
+                  .map((p) => PluginSource(name: p.name, qualities: p.qualities))
+                  .toList(),
+              enabled: plugin.isEnabled &&
+                  guest.selected &&
+                  guest.state == GuestState.ready,
+              error: guest.error,
+              parentName: plugin.name,
+              runtime: plugin.isV3 ? 'v3' : 'v2',
+            ),
+          );
+        }
+      }
+    }
+    // 旧版 v1 插件单独成列；v2/v3 已在上方渲染，这里必须排除，
+    // 否则同一个 v3 插件会被画出两张卡片。
+    for (final plugin in plugins.where((p) => !p.isCeruPlugin)) {
+      rows.add(
+        _PluginRow(
+          key: plugin.id,
+          pluginId: plugin.id,
+          plugin: plugin,
+          name: plugin.name,
+          version: plugin.version,
+          author: plugin.author,
+          description: plugin.description,
+          sources: plugin.supportedSources,
+          enabled: plugin.isEnabled,
+          isLegacy: true,
+        ),
+      );
+    }
+    return rows;
+  }
+
+  Widget _buildCard(ThemeColors colors, _PluginRow row, V2PluginService v2) {
+    final isV3 = row.runtime == 'v3';
+    // Guest 行沿用适配器自己的徽标（如「洛雪插件」），不要因为父插件是 v3
+    // 就退化成 v3 标签。
+    final badgeLabel = row.isGuest
+        ? (row.adapter?.badge?.label ?? row.adapter?.format ?? '子插件')
+        : isV3
+            ? 'v3'
+            : row.isLegacy
+                ? '澜音'
+                : 'v2';
+    final badgeBg = row.isGuest
+        ? _parseColor(row.adapter?.badge?.backgroundColor,
+            const Color(0xFF64748B))
+        : isV3
+            ? const Color(0xFF059669)
+            : const Color(0xFF2563EB);
+    final badgeFg = row.isGuest
+        ? _parseColor(row.adapter?.badge?.textColor, Colors.white)
+        : Colors.white;
 
     return Container(
-      margin: const EdgeInsets.only(bottom: AppSpacing.md),
+      margin: const EdgeInsets.only(bottom: 10),
+      padding: const EdgeInsets.all(14),
       decoration: BoxDecoration(
         color: colors.surface,
-        borderRadius: BorderRadius.circular(AppRadius.lg),
+        borderRadius: BorderRadius.circular(12),
         border: Border.all(
-          color: updateResult != null
-              ? const Color(0xFF4CAF50).withValues(alpha: 0.5)
-              : plugin.isEnabled
-                  ? colors.primary.withValues(alpha: 0.2)
-                  : colors.divider,
-          width: updateResult != null ? 1.5 : (plugin.isEnabled ? 1 : 0.5),
+          color: row.enabled
+              ? colors.primary.withValues(alpha: 0.35)
+              : colors.surfaceVariant,
         ),
       ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(
-              AppSpacing.md,
-              AppSpacing.md,
-              AppSpacing.sm,
-              0,
-            ),
-            child: Row(
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final wide = constraints.maxWidth >= 640;
+          final icon = _buildMark(colors, row);
+          final info = _buildInfo(colors, row, badgeLabel, badgeBg, badgeFg);
+          final actions = _buildActions(colors, row, v2);
+          if (wide) {
+            return Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Container(
-                  width: 44,
-                  height: 44,
-                  decoration: BoxDecoration(
-                    color: updateResult != null
-                        ? const Color(0xFF4CAF50).withValues(alpha: 0.12)
-                        : colors.primary.withValues(alpha: 0.12),
-                    borderRadius: BorderRadius.circular(AppRadius.md),
-                  ),
-                  child: Icon(
-                    updateResult != null
-                        ? Icons.system_update
-                        : Icons.extension,
-                    color: updateResult != null
-                        ? const Color(0xFF4CAF50)
-                        : colors.primary,
-                    size: 22,
-                  ),
+                icon,
+                const SizedBox(width: 14),
+                Expanded(child: info),
+                const SizedBox(width: 12),
+                SizedBox(width: 230, child: actions),
+              ],
+            );
+          }
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  icon,
+                  const SizedBox(width: 12),
+                  Expanded(child: info),
+                ],
+              ),
+              const SizedBox(height: 10),
+              actions,
+            ],
+          );
+        },
+      ),
+    );
+  }
+
+  Widget _buildMark(ThemeColors colors, _PluginRow row) {
+    final isAdapter = row.isGuest || (!row.isLegacy && row.plugin?.isCompatEnvironment == true);
+    return Container(
+      width: 44,
+      height: 44,
+      decoration: BoxDecoration(
+        color: isAdapter
+            ? colors.primary.withValues(alpha: 0.12)
+            : colors.surfaceVariant,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: colors.surfaceVariant),
+      ),
+      child: Icon(
+        isAdapter ? Icons.extension : Icons.album,
+        size: 24,
+        color: isAdapter ? colors.primary : colors.textSecondary,
+      ),
+    );
+  }
+
+  Widget _buildInfo(ThemeColors colors, _PluginRow row, String badgeLabel,
+      Color badgeBg, Color badgeFg) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Wrap(
+          spacing: 8,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 200),
+              child: Text(
+                row.name,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                    fontSize: 14,
+                    fontWeight: FontWeight.w600,
+                    color: colors.textPrimary),
+              ),
+            ),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
+              decoration: BoxDecoration(
+                color: badgeBg,
+                borderRadius: BorderRadius.circular(4),
+              ),
+              child: Text(
+                badgeLabel,
+                style: TextStyle(fontSize: 10, fontWeight: FontWeight.w600, color: badgeFg),
+              ),
+            ),
+            Text('v${row.version}',
+                style: TextStyle(fontSize: 11, color: colors.textHint)),
+          ],
+        ),
+        if (row.description.isNotEmpty) ...[
+          const SizedBox(height: 4),
+          Text(
+            row.description,
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(fontSize: 12, color: colors.textSecondary, height: 1.5),
+          ),
+        ],
+        const SizedBox(height: 8),
+        Wrap(
+          spacing: 6,
+          runSpacing: 6,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            _statusTag(colors, row),
+            if (row.author.isNotEmpty)
+              Text(row.author,
+                  style: TextStyle(fontSize: 11, color: colors.textHint)),
+            if (row.parentName != null)
+              Text('${context.tr('依赖')} ${row.parentName}',
+                  style: TextStyle(fontSize: 11, color: colors.textHint)),
+            ...row.sources.map(
+              (source) => Container(
+                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
+                decoration: BoxDecoration(
+                  color: colors.surfaceVariant,
+                  borderRadius: BorderRadius.circular(4),
                 ),
-                const SizedBox(width: AppSpacing.md),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Row(
-                        children: [
-                          Flexible(
-                            child: Text(
-                              plugin.name,
-                              style: TextStyle(
-                                fontSize: 15,
-                                fontWeight: FontWeight.w600,
-                                color: colors.textPrimary,
+                child: Text(source.name,
+                    style: TextStyle(fontSize: 10, color: colors.textSecondary)),
+              ),
+            ),
+          ],
+        ),
+        if (row.error != null)
+          Padding(
+            padding: const EdgeInsets.only(top: 8),
+            child: Container(
+              width: double.infinity,
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+              decoration: BoxDecoration(
+                color: Colors.orange.withValues(alpha: 0.1),
+                borderRadius: BorderRadius.circular(6),
+              ),
+              child: Text(
+                '${context.tr('加载异常')}: ${row.error}',
+                style: const TextStyle(fontSize: 11, color: Colors.orange),
+              ),
+            ),
+          ),
+      ],
+    );
+  }
+
+  Widget _statusTag(ThemeColors colors, _PluginRow row) {
+    final label = row.error != null
+        ? context.tr('加载异常')
+        : row.enabled
+            ? context.tr('运行中')
+            : context.tr('未使用');
+    final color = row.error != null
+        ? Colors.red
+        : row.enabled
+            ? const Color(0xFF2BA471)
+            : colors.textHint;
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.12),
+        borderRadius: BorderRadius.circular(4),
+      ),
+      child: Text(label,
+          style: TextStyle(fontSize: 10, fontWeight: FontWeight.w600, color: color)),
+    );
+  }
+
+  Widget _buildActions(ThemeColors colors, _PluginRow row, V2PluginService v2) {
+    // manifest 查询内部有缓存，但每张卡片每次构建只查一次：以前
+    // hasWebSettingsSurface 与标题各查一次，激活失败的插件会因此重复读盘解析脚本。
+    final showConfig = !row.isLegacy && !row.isGuest;
+    final settingsPageTitle =
+        showConfig && v2.hasWebSettingsSurface(row.pluginId)
+            ? v2.manifestFor(row.pluginId)
+                ?.contributes
+                .settingsPages
+                .firstOrNull
+                ?.title
+            : null;
+    return Wrap(
+      spacing: 6,
+      runSpacing: 4,
+      children: [
+        SizedBox(
+          height: 30,
+          child: OutlinedButton(
+            onPressed: () => _toggle(row, v2),
+            style: OutlinedButton.styleFrom(
+              padding: const EdgeInsets.symmetric(horizontal: 12),
+              side: BorderSide(color: row.enabled ? colors.surfaceVariant : colors.primary),
+              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(7)),
+            ),
+            child: Text(
+              row.enabled ? context.tr('关闭') : context.tr('使用'),
+              style: TextStyle(
+                  fontSize: 12,
+                  color: row.enabled ? colors.textSecondary : colors.primary),
+            ),
+          ),
+        ),
+        _textAction(colors, context.tr('权限'), Icons.lock_outline,
+            () => _showPermissions(colors, row, v2)),
+        if (showConfig)
+          _textAction(
+            colors,
+            settingsPageTitle ?? context.tr('配置'),
+            Icons.settings_outlined,
+            () => _showConfig(colors, row, v2),
+          ),
+        if (row.isV3 && !row.isGuest)
+          _textAction(colors, context.tr('页面'), Icons.open_in_new,
+              () => _openV3Surface(row)),
+        PopupMenuButton<String>(
+          padding: EdgeInsets.zero,
+          icon: Icon(Icons.more_horiz, size: 20, color: colors.textHint),
+          onSelected: (value) {
+            if (value == 'uninstall') _confirmUninstall(colors, row, v2);
+            if (value == 'logs') _showLogs(colors, row, v2);
+          },
+          itemBuilder: (_) => [
+            PopupMenuItem(
+              value: 'logs',
+              child: Text(context.tr('查看日志'),
+                  style: TextStyle(fontSize: 13, color: colors.textPrimary)),
+            ),
+            PopupMenuItem(
+              value: 'uninstall',
+              child: Text(context.tr('卸载插件'),
+                  style: const TextStyle(fontSize: 13, color: Colors.red)),
+            ),
+          ],
+        ),
+      ],
+    );
+  }
+
+  Widget _textAction(ThemeColors colors, String label, IconData icon, VoidCallback onTap) {
+    return SizedBox(
+      height: 30,
+      child: TextButton.icon(
+        onPressed: onTap,
+        icon: Icon(icon, size: 15),
+        label: Text(label, style: const TextStyle(fontSize: 12)),
+        style: TextButton.styleFrom(
+          padding: const EdgeInsets.symmetric(horizontal: 6),
+          foregroundColor: colors.textSecondary,
+        ),
+      ),
+    );
+  }
+
+  // ---------------------------------------------------------------------------
+  // 操作
+  // ---------------------------------------------------------------------------
+
+  Future<void> _openV3Surface(_PluginRow row) async {
+    try {
+      final info = await ref
+          .read(app.v3PluginServiceProvider)
+          .loadWebSurface(row.pluginId);
+      if (info == null) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text(context.tr('该插件没有可用的 Web 页面'))),
+          );
+        }
+        return;
+      }
+      if (!mounted) return;
+      showDialog<void>(
+        context: context,
+        builder: (_) => PluginSurfaceDialog(
+          pluginId: row.pluginId,
+          surfaceId: 'v3-web',
+          title: info['title']?.toString() ?? row.name,
+          source: info['source']?.toString() ?? '',
+          presentation: info['presentation'] is Map
+              ? Map<String, dynamic>.from(info['presentation'])
+              : const <String, dynamic>{},
+          initialState: info['state'] is Map
+              ? Map<String, dynamic>.from(info['state'])
+              : const <String, dynamic>{},
+          runtime: 3,
+        ),
+      );
+    } catch (error) {
+      _error(context, error);
+    }
+  }
+
+  Future<void> _toggle(_PluginRow row, V2PluginService v2) async {
+    try {
+      if (row.isGuest) {
+        // 兼容环境未启用时 GuestStore 已被销毁，选中操作只能改持久化标志，
+        // UI 永远不会变成「运行中」。提前给出可读原因，而不是静默失败。
+        if (row.plugin?.isEnabled != true) {
+          throw Exception(
+            context.tr('请先启用「${row.parentName}」再使用该洛雪音源'),
+          );
+        }
+        // 同一兼容环境内始终只有一个洛雪音源被选中；不同插件互不影响。
+        if (row.isV3) {
+          await ref
+              .read(app.v3PluginServiceProvider)
+              .selectGuest(row.pluginId, row.enabled ? null : row.guest!.id);
+        } else {
+          await v2.selectGuest(row.pluginId, row.enabled ? null : row.guest!.id);
+        }
+      } else if (row.isV3) {
+        await ref
+            .read(app.v3PluginServiceProvider)
+            .setEnabled(row.pluginId, !row.enabled);
+      } else {
+        await ref
+            .read(pluginServiceProvider)
+            .togglePlugin(row.pluginId, !row.enabled);
+      }
+      _refresh();
+    } catch (error) {
+      _error(context, error);
+    }
+  }
+
+  void _refresh() {
+    ref.invalidate(pluginsProvider);
+    ref.invalidate(pluginInitializedProvider);
+    ref.invalidate(v2PluginInitializedProvider);
+    if (mounted) setState(() {});
+  }
+
+  /// 刷新按钮：重新加载插件脚本（插件可在加载时发起 updateAlert），
+  /// 再按 updateUrl 检查远程版本，结果统一交给 CeruMusic 风格的更新弹窗。
+  Future<void> _handleRefresh() async {
+    if (_refreshing) return;
+    setState(() => _refreshing = true);
+    // 旧缓冲已由 initState 读取，避免下一次加载重复弹出同一条通知。
+    ref.read(pluginServiceProvider).clearAllBufferedUpdateNotices();
+
+    _refresh();
+    try {
+      await ref.read(pluginInitializedProvider.future);
+      final plugins = await ref.read(pluginsProvider.future);
+      await ref.read(pluginsProvider.notifier).checkForUpdates(plugins);
+
+      final results = ref.read(pluginUpdateResultsProvider).where(
+        (result) => result.available,
+      );
+      for (final result in results) {
+        _enqueueUpdatePrompt(_PluginUpdatePrompt.fromResult(result));
+      }
+
+      if (mounted &&
+          !_showingUpdatePrompt &&
+          _updatePromptQueue.isEmpty &&
+          results.isEmpty) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(context.tr('未发现插件更新'))),
+        );
+      }
+    } catch (error) {
+      if (mounted) _error(context, error);
+    } finally {
+      if (mounted) setState(() => _refreshing = false);
+    }
+  }
+
+  void _enqueueUpdatePrompt(_PluginUpdatePrompt prompt) {
+    if (!_queuedUpdatePluginIds.add(prompt.pluginId)) return;
+    _updatePromptQueue.add(prompt);
+    _showNextUpdatePrompt();
+  }
+
+  void _showNextUpdatePrompt() {
+    if (_showingUpdatePrompt || _updatePromptQueue.isEmpty || !mounted) return;
+    final prompt = _updatePromptQueue.removeFirst();
+    _showingUpdatePrompt = true;
+    final colors = ref.read(themeColorsProvider);
+
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: colors.surface,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+        title: Row(
+          children: [
+            Icon(Icons.system_update_alt, color: colors.primary, size: 22),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                prompt.title,
+                style: TextStyle(
+                  color: colors.textPrimary,
+                  fontSize: 16,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ),
+          ],
+        ),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                prompt.content,
+                style: TextStyle(color: colors.textSecondary, fontSize: 13),
+              ),
+              if (prompt.versionText.isNotEmpty) ...[
+                const SizedBox(height: 10),
+                Text(
+                  prompt.versionText,
+                  style: TextStyle(color: colors.textHint, fontSize: 12),
+                ),
+              ],
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: Text(ctx.tr('稍后更新'),
+                style: TextStyle(color: colors.textHint)),
+          ),
+          if (prompt.hasUrl)
+            FilledButton(
+              onPressed: () {
+                Navigator.pop(ctx);
+                if (context.mounted) {
+                  openExternalUrl(context, prompt.url!);
+                }
+              },
+              child: Text(ctx.tr('立即更新')),
+            ),
+        ],
+      ),
+    ).whenComplete(() {
+      ref.read(pluginServiceProvider).clearBufferedUpdateNotice(prompt.pluginId);
+      _queuedUpdatePluginIds.remove(prompt.pluginId);
+      _showingUpdatePrompt = false;
+      if (mounted) _showNextUpdatePrompt();
+    });
+  }
+
+  void _error(BuildContext ctx, Object error) {
+    showDialog(
+      context: ctx,
+      builder: (c) => AlertDialog(
+        title: Text(c.tr('操作失败')),
+        content: Text(PluginManagementPage.pluginErrorMessage(error)),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(c), child: Text(c.tr('关闭'))),
+        ],
+      ),
+    );
+  }
+
+  /// 打开官方 Ceru 音源市场（单平台 v2 音源插件）。
+  void _openCeruMarket(BuildContext context) {
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (_) => const CeruMarketSheet(),
+    ).whenComplete(_refresh);
+  }
+
+  Future<void> _confirmUninstall(
+      ThemeColors colors, _PluginRow row, V2PluginService v2) async {
+    final targetIsGuest = row.isGuest;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: colors.surface,
+        title: Text(targetIsGuest ? ctx.tr('移除子插件') : ctx.tr('确认卸载')),
+        content: Text(
+          targetIsGuest
+              ? ctx.tr('确定移除"${row.name}"及其授权记录吗？')
+              : ctx.tr('确定要卸载插件 "${row.name}" 吗？'),
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: Text(ctx.tr('取消'))),
+          FilledButton(
+            style: FilledButton.styleFrom(backgroundColor: Colors.red),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: Text(targetIsGuest ? ctx.tr('确认移除') : ctx.tr('确认卸载')),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true) return;
+    try {
+      if (targetIsGuest) {
+        if (row.isV3) {
+          await ref
+              .read(app.v3PluginServiceProvider)
+              .removeGuest(row.pluginId, row.guest!.id);
+        } else {
+          await v2.removeGuest(row.pluginId, row.guest!.id);
+        }
+      } else if (row.isV3) {
+        await ref.read(app.v3PluginServiceProvider).uninstall(row.pluginId);
+      } else {
+        await ref.read(pluginServiceProvider).uninstallPlugin(row.pluginId);
+      }
+      _refresh();
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text(context.tr('已卸载'))));
+      }
+    } catch (error) {
+      _error(context, error);
+    }
+  }
+
+  void _showLogs(ThemeColors colors, _PluginRow row, V2PluginService v2) {
+    final message = row.error ??
+        (row.isGuest
+            ? context.tr('子插件由兼容环境提供能力，日志请在兼容环境卡片中查看。')
+            : context.tr('暂无异常日志'));
+    showDialog(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: colors.surface,
+        title: Text(ctx.tr('${row.name} - 插件日志')),
+        content: SizedBox(
+          width: double.maxFinite,
+          child: Container(
+            padding: const EdgeInsets.all(12),
+            decoration: BoxDecoration(
+              color: const Color(0xFF1E1E1E),
+              borderRadius: BorderRadius.circular(8),
+            ),
+            child: Text(message,
+                style: const TextStyle(
+                    fontFamily: 'monospace', fontSize: 12, color: Colors.white)),
+          ),
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: Text(ctx.tr('关闭'))),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _showPermissions(
+      ThemeColors colors, _PluginRow row, V2PluginService v2) async {
+    final items = row.isGuest
+        ? [
+            const _PermissionItem('network.request', 'network.request',
+                '允许此子插件请求在线音乐服务并解析播放地址'),
+            const _PermissionItem('network.private', 'network.private',
+                '允许此子插件访问本机或局域网接口'),
+          ]
+        : (row.plugin?.permissions ?? const [])
+            .map((p) => _PermissionItem(p.key, p.name, p.reason))
+            .toList();
+
+    await showDialog(
+      context: context,
+      builder: (ctx) => StatefulBuilder(builder: (ctx, setDialog) {
+        return AlertDialog(
+          backgroundColor: colors.surface,
+          title: Text(ctx.tr('${row.name} - 权限管理')),
+          content: SizedBox(
+            width: double.maxFinite,
+            child: items.isEmpty
+                ? Text(ctx.tr('该插件没有声明权限'),
+                    style: TextStyle(color: colors.textHint))
+                : ListView.separated(
+                    shrinkWrap: true,
+                    itemCount: items.length,
+                    separatorBuilder: (_, __) => const SizedBox(height: 10),
+                    itemBuilder: (context, index) {
+                      final item = items[index];
+                      final granted = row.isGuest
+                          ? true
+                          : v2.permissionsFor(row.pluginId)
+                              .where((p) => p.key == item.key)
+                              .firstOrNull
+                              ?.granted ??
+                              false;
+                      return Container(
+                        padding: const EdgeInsets.all(12),
+                        decoration: BoxDecoration(
+                          border: Border.all(color: colors.surfaceVariant),
+                          borderRadius: BorderRadius.circular(10),
+                        ),
+                        child: Row(
+                          children: [
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(item.name,
+                                      style: TextStyle(
+                                          fontSize: 13,
+                                          fontWeight: FontWeight.w600,
+                                          color: colors.textPrimary)),
+                                  const SizedBox(height: 4),
+                                  Text(item.reason,
+                                      style: TextStyle(
+                                          fontSize: 12,
+                                          color: colors.textSecondary)),
+                                ],
                               ),
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
                             ),
-                          ),
-                          const SizedBox(width: AppSpacing.sm),
-                          Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 6,
-                              vertical: 2,
-                            ),
-                            decoration: BoxDecoration(
-                              color: typeColor.withValues(alpha: 0.15),
-                              borderRadius: BorderRadius.circular(4),
-                            ),
-                            child: Text(
-                              context.tr(typeLabel),
-                              style: TextStyle(
-                                fontSize: 10,
-                                fontWeight: FontWeight.w500,
-                                color: typeColor,
-                              ),
-                            ),
-                          ),
-                          if (updateResult != null) ...[
-                            const SizedBox(width: AppSpacing.sm),
-                            Container(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 6,
-                                vertical: 2,
-                              ),
-                              decoration: BoxDecoration(
-                                color: const Color(0xFF4CAF50).withValues(alpha: 0.15),
-                                borderRadius: BorderRadius.circular(4),
-                              ),
-                              child: Text(
-                                context.tr('可更新 v${updateResult.remoteVersion}'),
-                                style: const TextStyle(
-                                  fontSize: 10,
-                                  fontWeight: FontWeight.w500,
-                                  color: Color(0xFF4CAF50),
-                                ),
-                              ),
+                            Switch(
+                              value: granted,
+                              onChanged: row.isGuest
+                                  ? null
+                                  : (value) async {
+                                      await v2.setPermission(
+                                          row.pluginId, item.key, value);
+                                      setDialog(() {});
+                                    },
                             ),
                           ],
-                        ],
+                        ),
+                      );
+                    },
+                  ),
+          ),
+          actions: [
+            TextButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: Text(ctx.tr('完成'))),
+          ],
+        );
+      }),
+    );
+  }
+
+  /// v3 插件配置：`provides.accounts` 登录入口 + `manifest.config` 键值编辑。
+  Future<void> _showV3Config(ThemeColors colors, _PluginRow row) async {
+    final v3 = ref.read(app.v3PluginServiceProvider);
+    final pluginId = row.pluginId;
+    final accounts = v3.accountDecls(pluginId);
+    final merged = <String, dynamic>{
+      ...(v3.getConfigSchema(pluginId) ?? const <String, dynamic>{}),
+      ...v3.getConfig(pluginId),
+    };
+    final configControllers = <String, TextEditingController>{
+      for (final entry in merged.entries)
+        entry.key: TextEditingController(text: entry.value?.toString() ?? ''),
+    };
+    final accountControllers = <String, TextEditingController>{};
+    for (final decl in accounts) {
+      final id = decl['id']?.toString() ?? '';
+      if (id.isEmpty) continue;
+      final saved = v3.accountValues(pluginId, id);
+      accountControllers[id] = TextEditingController(
+        text: saved['card']?.toString() ?? '',
+      );
+    }
+    final newKey = TextEditingController();
+    final newValue = TextEditingController();
+    String? busyAccount;
+    var saving = false;
+
+    await showDialog(
+      context: context,
+      builder: (ctx) => StatefulBuilder(builder: (ctx, setDialog) {
+        void toast(String message) {
+          if (!ctx.mounted) return;
+          ScaffoldMessenger.of(ctx)
+              .showSnackBar(SnackBar(content: Text(message)));
+        }
+
+        return AlertDialog(
+          backgroundColor: colors.surface,
+          title: Text(ctx.tr('${row.name} - 配置')),
+          content: SizedBox(
+            width: double.maxFinite,
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  if (accounts.isNotEmpty) ...[
+                    Text(
+                      ctx.tr('账号登录'),
+                      style: TextStyle(
+                          fontSize: 14,
+                          fontWeight: FontWeight.w600,
+                          color: colors.textPrimary),
+                    ),
+                    const SizedBox(height: 8),
+                    ...accounts.map((decl) {
+                      final id = decl['id']?.toString() ?? '';
+                      final controller = accountControllers[id];
+                      if (id.isEmpty || controller == null) {
+                        return const SizedBox.shrink();
+                      }
+                      final loggedIn = v3.isAccountLoggedIn(pluginId, id);
+                      return Padding(
+                        padding: const EdgeInsets.only(bottom: 12),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Row(
+                              children: [
+                                Expanded(
+                                  child: Text(
+                                    decl['title']?.toString() ?? ctx.tr('密钥'),
+                                    style: TextStyle(
+                                        fontSize: 13,
+                                        color: colors.textPrimary),
+                                  ),
+                                ),
+                                if (loggedIn)
+                                  Container(
+                                    padding: const EdgeInsets.symmetric(
+                                        horizontal: 6, vertical: 2),
+                                    decoration: BoxDecoration(
+                                      color: colors.primary.withOpacity(0.12),
+                                      borderRadius: BorderRadius.circular(4),
+                                    ),
+                                    child: Text(
+                                      ctx.tr('已登录'),
+                                      style: TextStyle(
+                                          fontSize: 10, color: colors.primary),
+                                    ),
+                                  ),
+                              ],
+                            ),
+                            const SizedBox(height: 6),
+                            TextField(
+                              controller: controller,
+                              obscureText: true,
+                              style: TextStyle(
+                                  fontSize: 13, color: colors.textPrimary),
+                              decoration: InputDecoration(
+                                labelText: ctx.tr('卡密 / 密钥'),
+                                hintText: loggedIn
+                                    ? ctx.tr('已保存，可输入新值覆盖')
+                                    : null,
+                                border: const OutlineInputBorder(),
+                              ),
+                            ),
+                            const SizedBox(height: 6),
+                            Row(
+                              children: [
+                                ElevatedButton(
+                                  onPressed: busyAccount != null
+                                      ? null
+                                      : () async {
+                                          final card = controller.text.trim();
+                                          if (card.isEmpty) {
+                                            toast(ctx.tr('请输入卡密'));
+                                            return;
+                                          }
+                                          setDialog(() => busyAccount = id);
+                                          try {
+                                            await v3.loginAccount(
+                                                pluginId, id, {'card': card});
+                                            toast(ctx.tr('登录成功'));
+                                            setDialog(() {});
+                                          } catch (e) {
+                                            toast('${ctx.tr('登录失败')}: $e');
+                                          } finally {
+                                            setDialog(
+                                                () => busyAccount = null);
+                                          }
+                                        },
+                                  child: Text(busyAccount == id
+                                      ? ctx.tr('验证中...')
+                                      : ctx.tr('登录')),
+                                ),
+                                if (loggedIn) ...[
+                                  const SizedBox(width: 8),
+                                  TextButton(
+                                    onPressed: () async {
+                                      await v3.logoutAccount(pluginId, id);
+                                      controller.clear();
+                                      setDialog(() {});
+                                      toast(ctx.tr('已退出登录'));
+                                    },
+                                    child: Text(ctx.tr('退出登录')),
+                                  ),
+                                ],
+                              ],
+                            ),
+                          ],
+                        ),
+                      );
+                    }),
+                    const Divider(height: 16),
+                  ],
+                  ...configControllers.entries.map((entry) => Padding(
+                        padding: const EdgeInsets.only(bottom: 8),
+                        child: TextField(
+                          controller: entry.value,
+                          style: TextStyle(
+                              fontSize: 13, color: colors.textPrimary),
+                          decoration: InputDecoration(
+                            labelText: entry.key,
+                            labelStyle: TextStyle(color: colors.textHint),
+                            border: const OutlineInputBorder(),
+                          ),
+                        ),
+                      )),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: TextField(
+                          controller: newKey,
+                          decoration: InputDecoration(
+                              labelText: ctx.tr('新键名')),
+                        ),
                       ),
-                      const SizedBox(height: 2),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: TextField(
+                          controller: newValue,
+                          decoration:
+                              InputDecoration(labelText: ctx.tr('值')),
+                        ),
+                      ),
+                    ],
+                  ),
+                  TextButton.icon(
+                    onPressed: () {
+                      final key = newKey.text.trim();
+                      if (key.isEmpty) return;
+                      setDialog(() {
+                        configControllers[key] =
+                            TextEditingController(text: newValue.text);
+                        newKey.clear();
+                        newValue.clear();
+                      });
+                    },
+                    icon: const Icon(Icons.add, size: 16),
+                    label: Text(ctx.tr('添加配置项')),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          actions: [
+            TextButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: Text(ctx.tr('取消'))),
+            TextButton(
+              onPressed: saving
+                  ? null
+                  : () async {
+                      final config = <String, dynamic>{};
+                      configControllers.forEach((k, c) => config[k] = c.text);
+                      final key = newKey.text.trim();
+                      if (key.isNotEmpty) config[key] = newValue.text;
+                      setDialog(() => saving = true);
+                      try {
+                        await v3.setConfig(pluginId, config);
+                        if (ctx.mounted) Navigator.pop(ctx);
+                        _refresh();
+                      } catch (e) {
+                        toast('${ctx.tr('保存失败')}: $e');
+                      } finally {
+                        setDialog(() => saving = false);
+                      }
+                    },
+              child: Text(ctx.tr('保存')),
+            ),
+          ],
+        );
+      }),
+    );
+  }
+
+  Future<void> _showConfig(
+      ThemeColors colors, _PluginRow row, V2PluginService v2) async {
+    // v3 插件的登录入口来自 provides.accounts（如 Apple Music 卡密），
+    // v2 的 config/schema 通路对它无效，单独走 v3 配置对话框。
+    if (row.isV3) {
+      await _showV3Config(colors, row);
+      return;
+    }
+    // CeruMusic：settingsPages[].view 指向 surface；web 类型由插件自己的
+    // WebView 面板承载（例如 B站扫码登录），schema 类型才用下面的原生表单。
+    if (v2.hasWebSettingsSurface(row.pluginId)) {
+      try {
+        await v2.openSettingsSurface(row.pluginId);
+      } catch (error) {
+        if (context.mounted) _error(context, error);
+      }
+      return;
+    }
+    // 用 manifest.config 的静态默认值预填（CeruMusic 的 ctx.config.get() 也是
+    // manifest 默认值 + 用户覆盖），这样用户能看到需要填写的键名，
+    // 例如付费音源插件的 apiOrigin / serverUrl。
+    final manifestConfig =
+        v2.manifestFor(row.pluginId)?.config ?? const <String, dynamic>{};
+    final current = <String, dynamic>{
+      ...manifestConfig,
+      ...v2.getConfig(row.pluginId),
+    };
+    // v2 schema drawer（CeruMusic 的「配置」按钮走的就是它）
+    final schema = await v2.getConfigSchema(row.pluginId);
+    final root = schema?['root'];
+    final schemaChildren = root is Map && root['children'] is List
+        ? List<dynamic>.from(root['children'])
+        : <dynamic>[];
+    final submitAction = root is Map ? root['submitAction']?.toString() : null;
+    final schemaControllers = <String, TextEditingController>{};
+    for (final child in schemaChildren) {
+      if (child is! Map) continue;
+      final bind = child['bind']?.toString();
+      if (bind == null || bind.isEmpty) continue;
+      schemaControllers[bind] = TextEditingController(
+        text: current[bind]?.toString() ?? child['default']?.toString() ?? '',
+      );
+    }
+    final controllers = <String, TextEditingController>{};
+    current.forEach((key, value) {
+      controllers[key] = TextEditingController(text: value?.toString() ?? '');
+    });
+    final newKey = TextEditingController();
+    final newValue = TextEditingController();
+
+    await showDialog(
+      context: context,
+      builder: (ctx) => StatefulBuilder(builder: (ctx, setDialog) {
+        return AlertDialog(
+          backgroundColor: colors.surface,
+          title: Text(ctx.tr('${row.name} - 配置')),
+          content: SizedBox(
+            width: double.maxFinite,
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (schemaChildren.isNotEmpty)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 12),
+                      child: Text(
+                        root is Map && root['title'] != null
+                            ? root['title'].toString()
+                            : ctx.tr('插件设置'),
+                        style: TextStyle(
+                            fontSize: 14,
+                            fontWeight: FontWeight.w600,
+                            color: colors.textPrimary),
+                      ),
+                    ),
+                  ...schemaChildren.whereType<Map>().map((field) {
+                    final bind = field['bind']?.toString() ?? '';
+                    final type = field['type']?.toString() ?? 'text-input';
+                    if (type == 'text' || type == 'button') {
+                      return Padding(
+                        padding: const EdgeInsets.only(bottom: 8),
+                        child: Text(
+                          field['label']?.toString() ?? bind,
+                          style:
+                              TextStyle(fontSize: 12, color: colors.textHint),
+                        ),
+                      );
+                    }
+                    final controller = schemaControllers[bind] ??
+                        TextEditingController();
+                    final isPassword = type == 'password';
+                    return Padding(
+                      padding: const EdgeInsets.only(bottom: 8),
+                      child: TextField(
+                        controller: controller,
+                        obscureText: isPassword,
+                        style: TextStyle(fontSize: 13, color: colors.textPrimary),
+                        decoration: InputDecoration(
+                          labelText: field['label']?.toString() ?? bind,
+                          hintText: field['placeholder']?.toString(),
+                          helperText: field['description']?.toString(),
+                          helperStyle: TextStyle(color: colors.textHint),
+                          border: const OutlineInputBorder(),
+                        ),
+                      ),
+                    );
+                  }),
+                  if (schemaChildren.isNotEmpty)
+                    const Divider(height: 16),
+                  ...controllers.entries.map(
+                    (entry) => Padding(
+                      padding: const EdgeInsets.only(bottom: 8),
+                      child: TextField(
+                        controller: entry.value,
+                        style: TextStyle(fontSize: 13, color: colors.textPrimary),
+                        decoration: InputDecoration(
+                          labelText: entry.key,
+                          labelStyle: TextStyle(color: colors.textHint),
+                          border: const OutlineInputBorder(),
+                        ),
+                      ),
+                    ),
+                  ),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: TextField(
+                          controller: newKey,
+                          style: TextStyle(fontSize: 13, color: colors.textPrimary),
+                          decoration: InputDecoration(
+                            labelText: ctx.tr('新键名'),
+                            labelStyle: TextStyle(color: colors.textHint),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: TextField(
+                          controller: newValue,
+                          style: TextStyle(fontSize: 13, color: colors.textPrimary),
+                          decoration: InputDecoration(
+                            labelText: ctx.tr('值'),
+                            labelStyle: TextStyle(color: colors.textHint),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  TextButton.icon(
+                    onPressed: () {
+                      final key = newKey.text.trim();
+                      if (key.isEmpty) return;
+                      setDialog(() {
+                        controllers[key] =
+                            TextEditingController(text: newValue.text);
+                        newKey.clear();
+                        newValue.clear();
+                      });
+                    },
+                    icon: const Icon(Icons.add, size: 16),
+                    label: Text(ctx.tr('添加配置项')),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          actions: [
+            TextButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: Text(ctx.tr('取消'))),
+            TextButton(
+              onPressed: () async {
+                final config = <String, dynamic>{};
+                controllers.forEach((key, c) => config[key] = c.text);
+                final key = newKey.text.trim();
+                if (key.isNotEmpty) config[key] = newValue.text;
+                schemaControllers.forEach((k, c) => config[k] = c.text);
+
+                // schema 表单：先调用插件声明的 submitAction 让插件自己校验并保存，
+                // 再把同样的键写入宿主配置（ctx.config.get() 会合并它）。
+                if (submitAction != null && submitAction.isNotEmpty) {
+                  final message = await v2.submitConfigForm(
+                    row.pluginId,
+                    submitAction,
+                    <String, dynamic>{
+                      'source': 'settings-form',
+                      ...config,
+                      if (root is Map && root['submitInput'] is Map)
+                        ...Map<String, dynamic>.from(root['submitInput']),
+                    },
+                  );
+                  if (message != null && message.isNotEmpty &&
+                      context.mounted) {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                        SnackBar(content: Text(message)));
+                  }
+                }
+                await v2.setConfig(row.pluginId, config);
+                if (context.mounted) {
+                  Navigator.pop(ctx);
+                  _refresh();
+                }
+              },
+              child: Text(ctx.tr('保存')),
+            ),
+          ],
+        );
+      }),
+    );
+  }
+
+  // ---------------------------------------------------------------------------
+  // 添加插件（复刻桌面端导入对话框）
+  // ---------------------------------------------------------------------------
+
+  /// 读取已安装插件声明的 Guest 适配器。
+  ///
+  /// 旧版本安装的兼容环境可能没有把 `guestAdapters` 写进 PluginInfo，
+  /// 且插件激活失败时运行时 host 也不存在；此时静态读取磁盘上的制品清单，
+  /// 保证「洛雪格式」仍然可选。
+  Future<List<V2GuestAdapter>> _installedGuestAdapters(PluginInfo plugin) async {
+    if (plugin.guestAdapters.isNotEmpty) return plugin.guestAdapters;
+    final path = plugin.filePath;
+    if (path == null) return const [];
+    try {
+      final file = File(path);
+      if (!await file.exists()) return const [];
+      final code = await file.readAsString();
+      final v3 = V3ArtifactReader.tryRead(code);
+      if (v3 != null) return v3.manifest.toGuestAdapters();
+      final v2 = PluginArtifactReader.tryRead(code);
+      if (v2 != null) return v2.manifest.contributes.guestAdapters;
+    } catch (e) {
+      print('[PluginManagement] 读取插件清单失败 $path: $e');
+    }
+    return const [];
+  }
+
+  Future<void> _showAddPluginDialog(
+      ThemeColors colors, List<PluginInfo> plugins, V2PluginService v2) async {
+    // 兼容环境提供的 Guest 格式（洛雪格式等）来自所有已启用的兼容环境插件。
+    // 仅看已保存的 PluginInfo 不够：旧版本安装的插件可能没把 guestAdapters
+    // 写进列表；运行时 host 的 manifest 才是权威来源。两个来源合并去重。
+    final v3 = ref.read(app.v3PluginServiceProvider);
+    final compatFormats = <_ImportFormat>[];
+    final seenFormats = <String>{};
+
+    void addFormat(String key, String label) {
+      if (key.isEmpty || !seenFormats.add(key)) return;
+      compatFormats.add(
+        _ImportFormat(key, label.isNotEmpty ? label : key.split(':').last),
+      );
+    }
+
+    for (final p in plugins) {
+      // 不再要求 p.isCompatEnvironment：旧安装记录里 guestAdapters 为空，
+      // 但制品文件里的清单仍然声明了兼容环境。
+      if (!p.isEnabled || !p.isCeruPlugin) continue;
+      for (final a in await _installedGuestAdapters(p)) {
+        addFormat('${p.manifestId ?? p.id}:${a.id}',
+            a.title.isNotEmpty ? a.title : a.format);
+      }
+    }
+    for (final host in v2.hosts) {
+      for (final a in host.manifest.contributes.guestAdapters) {
+        addFormat('${host.pluginId}:${a.id}',
+            a.title.isNotEmpty ? a.title : a.format);
+      }
+    }
+    for (final entry in v3.hosts.entries) {
+      for (final a in entry.value.manifest.toGuestAdapters()) {
+        addFormat('${entry.key}:${a.id}',
+            a.title.isNotEmpty ? a.title : a.format);
+      }
+    }
+    final formats = <_ImportFormat>[
+      const _ImportFormat('ceru', '澜音插件'),
+      ...compatFormats,
+    ];
+    var selectedFormat = formats.first.value;
+    var online = false;
+    final urlController = TextEditingController();
+
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(builder: (ctx, setDialog) {
+        return AlertDialog(
+          backgroundColor: colors.surface,
+          // 键盘弹出后弹窗高度被压缩：内容必须可滚动，否则 Column 溢出
+          // （黄黑条纹）会把输入框画到 actions 上，遮住「官方音源市场」。
+          scrollable: true,
+          insetPadding: const EdgeInsets.symmetric(horizontal: 24, vertical: 24),
+          title: Text(ctx.tr('添加插件')),
+          content: SizedBox(
+            width: double.maxFinite,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(ctx.tr('插件格式'),
+                    style: TextStyle(fontSize: 12, color: colors.textHint)),
+                const SizedBox(height: 6),
+                DropdownButtonFormField<String>(
+                  initialValue: selectedFormat,
+                  decoration: const InputDecoration(border: OutlineInputBorder()),
+                  items: [
+                    ...formats.map(
+                      (f) => DropdownMenuItem(
+                        value: f.value,
+                        child: Text(f.label,
+                            style: TextStyle(
+                                fontSize: 13, color: colors.textPrimary)),
+                      ),
+                    ),
+                    // 没有已启用的兼容环境时，仍显式列出洛雪格式并说明前置条件，
+                    // 避免用户以为该功能不存在。
+                    if (compatFormats.isEmpty)
+                      DropdownMenuItem<String>(
+                        value: '__lx_unavailable',
+                        enabled: false,
+                        child: Text(
+                          ctx.tr('洛雪格式（需兼容环境）'),
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                              fontSize: 12, color: colors.textHint),
+                        ),
+                      ),
+                  ],
+                  onChanged: (value) {
+                    if (value == null || value == '__lx_unavailable') return;
+                    setDialog(() => selectedFormat = value);
+                  },
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  ctx.tr('支持v2/v3 插件，自动识别运行环境。'),
+                  style: TextStyle(fontSize: 11, color: colors.textHint),
+                ),
+                const SizedBox(height: 16),
+                Wrap(
+                  children: [
+                    ChoiceChip(
+                      label: Text(ctx.tr('本地导入')),
+                      selected: !online,
+                      onSelected: (_) => setDialog(() => online = false),
+                      selectedColor: colors.primary,
+                    ),
+                    const SizedBox(width: 8),
+                    ChoiceChip(
+                      label: Text(ctx.tr('在线导入')),
+                      selected: online,
+                      onSelected: (_) => setDialog(() => online = true),
+                      selectedColor: colors.primary,
+                    ),
+                  ],
+                ),
+                if (online) ...[
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: urlController,
+                    style: TextStyle(fontSize: 13, color: colors.textPrimary),
+                    decoration: InputDecoration(
+                      hintText: ctx.tr('请输入插件下载地址（HTTP/HTTPS）'),
+                      border: const OutlineInputBorder(),
+                    ),
+                  ),
+                ] else
+                  Padding(
+                    padding: const EdgeInsets.only(top: 12),
+                    child: Text(ctx.tr('点击"确定"后选择要导入的插件文件'),
+                        style: TextStyle(fontSize: 12, color: colors.textHint)),
+                  ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () {
+                Navigator.pop(ctx, false);
+                _openCeruMarket(context);
+              },
+              child: Text(ctx.tr('官方音源市场')),
+            ),
+            TextButton(
+                onPressed: () => Navigator.pop(ctx, false),
+                child: Text(ctx.tr('返回'))),
+            FilledButton(
+                onPressed: () => Navigator.pop(ctx, true),
+                child: Text(ctx.tr('确定'))),
+          ],
+        );
+      }),
+    );
+    if (confirmed != true) return;
+
+    try {
+      final isGuest = selectedFormat != 'ceru';
+      // Guest 导入要路由到兼容环境所属的运行时（v2 / v3 各自管理自己的
+      // GuestStore），否则 v3 兼容环境导入的洛雪音源不会生效。
+      final guestParts = isGuest ? selectedFormat.split(':') : const <String>[];
+      final guestPlugin = guestParts.isEmpty
+          ? null
+          : plugins
+              .where((p) => (p.manifestId ?? p.id) == guestParts.first)
+              .firstOrNull;
+      final guestIsV3 = guestPlugin?.isV3 ?? false;
+      String? code;
+      if (online) {
+        final url = urlController.text.trim();
+        if (!url.startsWith('http://') && !url.startsWith('https://')) {
+          throw Exception(context.tr('请输入有效的 HTTP/HTTPS 地址'));
+        }
+        if (isGuest) {
+          if (guestIsV3) {
+            await ref
+                .read(app.v3PluginServiceProvider)
+                .importGuestFromUrl(guestParts[0], guestParts[1], url);
+          } else {
+            await v2.importGuestFromUrl(guestParts[0], guestParts[1], url);
+          }
+        } else {
+          await ref.read(pluginsProvider.notifier).downloadAndAddPlugin(url, 'cr');
+        }
+      } else {
+        final result = await FilePicker.platform.pickFiles(
+          dialogTitle: context.tr('选择插件文件'),
+          type: FileType.custom,
+          allowedExtensions: const ['js'],
+        );
+        if (result == null || result.files.isEmpty) return;
+        final path = result.files.single.path;
+        if (path == null) return;
+        code = await File(path).readAsString();
+        if (isGuest) {
+          if (guestIsV3) {
+            await ref
+                .read(app.v3PluginServiceProvider)
+                .importGuestScript(guestParts[0], guestParts[1], code);
+          } else {
+            await v2.importGuestScript(guestParts[0], guestParts[1], code);
+          }
+        } else if (V3ArtifactReader.sniffManifestVersion(code) == 3 ||
+            V3ArtifactReader.tryRead(code) != null) {
+          // v3 与 v2 使用同一确认流程，嗅探失败时再由静态读取兜底。
+          await ref.read(app.v3PluginServiceProvider).install(code: code);
+        } else {
+          // 文件选择器已经用过一次，这里直接安装选中的源码，避免触发
+          // file_picker 的 already_active 错误。
+          await v2.install(code: code);
+        }
+      }
+      _refresh();
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text(context.tr('导入成功'))));
+      }
+    } catch (error) {
+      _error(context, error);
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // 标签 2：能力分配
+  // ---------------------------------------------------------------------------
+
+  Widget _buildRoutingTab(ThemeColors colors) {
+    final v2 = ref.read(pluginServiceProvider).v2;
+    final sources = <String>{};
+    for (final host in v2.hosts) {
+      // 官方 ceru.* 插件的 provider id 是 netease/kugou/... 这类长 id，
+      // 归一到平台短 id，避免同一个平台在列表里出现两次。
+      sources.addAll(host.supportedSources.map(V2PluginHost.canonicalSourceId));
+    }
+    if (sources.isEmpty) {
+      return Center(
+        child: Text(context.tr('启用插件后可查看其功能与界面服务。'),
+            style: TextStyle(color: colors.textHint, fontSize: 13)),
+      );
+    }
+
+    final sourceList = sources.toList()..sort();
+    const capabilityLabels = <String, String>{
+      'tracks.search': '歌曲搜索',
+      'tracks.resolve': '播放解析',
+      'tracks.lyrics': '歌词',
+      'tracks.artworkHires': '高清封面',
+      'playlists.search': '歌单搜索',
+      'playlists.list': '歌单浏览',
+      'playlists.get': '歌单详情',
+      'charts.list': '排行榜',
+      'charts.getTracks': '榜单歌曲',
+    };
+
+    return ListView.builder(
+      padding: const EdgeInsets.all(AppSpacing.lg),
+      itemCount: sourceList.length,
+      itemBuilder: (context, index) {
+        final source = sourceList[index];
+        final implementations = v2.providerImplementations(source);
+        final selectedOwner = v2.providerOwner(source);
+        final ownerExists = implementations.any((h) => h.pluginId == selectedOwner);
+        final capabilities = <String>{};
+        for (final host in implementations) {
+          for (final entry in host.providerMethods.entries) {
+            if (V2PluginHost.canonicalSourceId(entry.key) == source) {
+              capabilities.addAll(entry.value);
+            }
+          }
+        }
+        return Container(
+          margin: const EdgeInsets.only(bottom: 10),
+          padding: const EdgeInsets.all(14),
+          decoration: BoxDecoration(
+            color: colors.surface,
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(color: colors.surfaceVariant),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Icon(Icons.extension, size: 18, color: colors.primary),
+                  const SizedBox(width: 8),
+                  Text(source,
+                      style: TextStyle(
+                          fontSize: 14,
+                          fontWeight: FontWeight.w600,
+                          color: colors.textPrimary)),
+                  const SizedBox(width: 8),
+                  Text(context.tr('${capabilities.length} 项功能'),
+                      style: TextStyle(fontSize: 11, color: colors.textHint)),
+                ],
+              ),
+              if (implementations.length > 1) ...[
+                const SizedBox(height: 10),
+                Text(context.tr('平台实现'),
+                    style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                        color: colors.textSecondary)),
+                const SizedBox(height: 4),
+                DropdownButtonFormField<String>(
+                  initialValue: ownerExists ? selectedOwner! : '__auto__',
+                  isExpanded: true,
+                  decoration: const InputDecoration(
+                    border: OutlineInputBorder(),
+                    isDense: true,
+                  ),
+                  items: [
+                    DropdownMenuItem<String>(
+                      value: '__auto__',
+                      child: Text(context.tr('自动（最近安装的插件）'),
+                          style: TextStyle(fontSize: 12, color: colors.textPrimary)),
+                    ),
+                    ...implementations.map(
+                      (h) => DropdownMenuItem<String>(
+                        value: h.pluginId,
+                        child: Text(h.manifest.name,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                                fontSize: 12, color: colors.textPrimary)),
+                      ),
+                    ),
+                  ],
+                  onChanged: (value) async {
+                    try {
+                      await v2.selectProviderOwner(
+                          source, value == '__auto__' ? null : value);
+                      _refresh();
+                    } catch (error) {
+                      if (context.mounted) _error(context, error);
+                    }
+                  },
+                ),
+              ],
+              const SizedBox(height: 10),
+              ...capabilities.map(
+                (cap) => Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 7),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(capabilityLabels[cap] ?? cap,
+                                style: TextStyle(
+                                    fontSize: 13, color: colors.textPrimary)),
+                            const SizedBox(height: 2),
+                            Text(cap,
+                                style: TextStyle(
+                                    fontSize: 10, color: colors.textHint)),
+                          ],
+                        ),
+                      ),
                       Text(
-                        '${plugin.author} · v${plugin.version}',
-                        style: TextStyle(fontSize: 12, color: colors.textHint),
+                        () {
+                          final capOwner = v2.capabilityOwner(source, cap);
+                          final effectiveOwner =
+                              capOwner ?? selectedOwner ?? implementations.first.pluginId;
+                          final host = implementations
+                              .where((h) => h.pluginId == effectiveOwner)
+                              .firstOrNull;
+                          return host?.manifest.name ?? context.tr('自动');
+                        }(),
+                        style:
+                            TextStyle(fontSize: 11, color: colors.textSecondary),
                       ),
                     ],
                   ),
                 ),
-                Switch(
-                  value: plugin.isEnabled,
-                  onChanged: (value) {
-                    _togglePlugin(plugin.id, value, colors);
-                  },
-                  activeTrackColor: colors.primary.withValues(alpha: 0.3),
-                  activeThumbColor: colors.primary,
-                ),
-              ],
-            ),
-          ),
-          if (plugin.description.isNotEmpty)
-            Padding(
-              padding: const EdgeInsets.fromLTRB(
-                AppSpacing.md,
-                AppSpacing.xs,
-                AppSpacing.md,
-                0,
-              ),
-              child: Text(
-                plugin.description,
-                style: TextStyle(fontSize: 12, color: colors.textHint),
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
-              ),
-            ),
-          if (plugin.supportedSources.isNotEmpty) ...[
-            const SizedBox(height: AppSpacing.sm),
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: AppSpacing.md),
-              child: Wrap(
-                spacing: 6,
-                runSpacing: 4,
-                children: plugin.supportedSources.map((source) {
-                  return Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 8,
-                      vertical: 3,
-                    ),
-                    decoration: BoxDecoration(
-                      color: colors.surfaceVariant,
-                      borderRadius: BorderRadius.circular(AppRadius.full),
-                    ),
-                    child: Text(
-                      '${source.name} ${source.qualities.isNotEmpty ? "· ${source.qualities.join("/")}" : ""}',
-                      style: TextStyle(
-                        fontSize: 11,
-                        color: colors.textSecondary,
-                      ),
-                    ),
-                  );
-                }).toList(),
-              ),
-            ),
-          ],
-          const SizedBox(height: AppSpacing.sm),
-          Divider(height: 1, color: colors.divider),
-          SizedBox(
-            height: 40,
-            child: Row(
-              children: [
-                const SizedBox(width: AppSpacing.md),
-                Icon(Icons.access_time, size: 14, color: colors.textHint),
-                const SizedBox(width: 4),
-                Text(
-                  context.tr(
-                    '${plugin.installTime.year}/${plugin.installTime.month.toString().padLeft(2, '0')}/${plugin.installTime.day.toString().padLeft(2, '0')} 安装',
-                  ),
-                  style: TextStyle(fontSize: 11, color: colors.textHint),
-                ),
-                const Spacer(),
-                if (updateResult != null)
-                  GestureDetector(
-                    onTap: () => _showUpdateDialog(colors, updateResult),
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: AppSpacing.md,
-                      ),
-                      child: Text(
-                        context.tr('更新'),
-                        style: TextStyle(
-                          fontSize: 12,
-                          color: Color(0xFF4CAF50),
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                    ),
-                  ),
-                // 插件测试仅对已启用插件显示：未启用的插件未加载运行时，
-                // 测试服务无法解析其音源与音质，展示按钮只会误导用户。
-                if (plugin.isEnabled)
-                  GestureDetector(
-                    onTap: () => _showPluginTestDialog(plugin),
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: AppSpacing.md,
-                      ),
-                      child: Text(
-                        context.tr('插件测试'),
-                        style: TextStyle(fontSize: 12, color: colors.primary),
-                      ),
-                    ),
-                  ),
-                GestureDetector(
-                  onTap: () => _showUninstallDialog(colors, plugin),
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: AppSpacing.md,
-                    ),
-                    child: Text(
-                      context.tr('卸载'),
-                      style: TextStyle(fontSize: 12, color: colors.error),
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Future<void> _togglePlugin(
-    String pluginId,
-    bool isEnabled,
-    ThemeColors colors,
-  ) async {
-    try {
-      await ref
-          .read(pluginsProvider.notifier)
-          .togglePlugin(pluginId, isEnabled);
-    } catch (error) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(PluginManagementPage.pluginErrorMessage(error)),
-          backgroundColor: colors.error,
-          behavior: SnackBarBehavior.floating,
-        ),
-      );
-    }
-  }
-
-  void _showAddPluginSheet(ThemeColors colors) {
-    showModalBottomSheet(
-      context: context,
-      backgroundColor: colors.surface,
-      isScrollControlled: true,
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
-      ),
-      builder: (ctx) => _AddPluginSheet(colors: colors, ref: ref),
-    );
-  }
-
-  void _showPluginTestDialog(PluginInfo plugin) {
-    showDialog(
-      context: context,
-      builder: (ctx) => PluginTestDialog(plugin: plugin),
-    );
-  }
-
-  void _showUninstallDialog(ThemeColors colors, PluginInfo plugin) {
-    showDialog(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        backgroundColor: colors.surface,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(AppRadius.lg),
-        ),
-        title: Text(
-          ctx.tr('卸载插件'),
-          style: TextStyle(color: colors.textPrimary, fontSize: 16),
-        ),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              ctx.tr('确定要卸载以下插件吗？'),
-              style: TextStyle(color: colors.textSecondary, fontSize: 14),
-            ),
-            const SizedBox(height: AppSpacing.md),
-            Container(
-              padding: const EdgeInsets.all(AppSpacing.md),
-              decoration: BoxDecoration(
-                color: colors.surfaceVariant,
-                borderRadius: BorderRadius.circular(AppRadius.md),
-              ),
-              child: Row(
-                children: [
-                  Icon(Icons.extension, color: colors.primary, size: 20),
-                  const SizedBox(width: AppSpacing.sm),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          plugin.name,
-                          style: TextStyle(
-                            fontSize: 14,
-                            fontWeight: FontWeight.w500,
-                            color: colors.textPrimary,
-                          ),
-                        ),
-                        Text(
-                          'v${plugin.version} · ${plugin.author}',
-                          style: TextStyle(
-                            fontSize: 12,
-                            color: colors.textHint,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ],
-              ),
-            ),
-            const SizedBox(height: AppSpacing.sm),
-            Text(
-              ctx.tr('卸载后将删除插件文件，此操作不可撤销。'),
-              style: TextStyle(fontSize: 12, color: colors.textHint),
-            ),
-          ],
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: Text(ctx.tr('取消'), style: TextStyle(color: colors.textHint)),
-          ),
-          TextButton(
-            onPressed: () {
-              ref.read(pluginsProvider.notifier).uninstallPlugin(plugin.id);
-              // 转换文案需在 pop 之前捕获（ctx 在 pop 后失效）
-              final msg = ctx.tr('插件${plugin.name}卸载成功');
-              Navigator.pop(ctx);
-              ScaffoldMessenger.of(context).showSnackBar(
-                SnackBar(
-                  content: Text(
-                    msg,
-                    style: TextStyle(color: colors.textOnPrimary),
-                  ),
-                  backgroundColor: colors.primary,
-                  behavior: SnackBarBehavior.floating,
-                ),
-              );
-            },
-            child: Text(
-              ctx.tr('卸载'),
-              style: TextStyle(
-                color: colors.error,
-                fontWeight: FontWeight.w600,
-              ),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  void _showUpdateDialog(ThemeColors colors, PluginUpdateResult result) {
-    showDialog(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        backgroundColor: colors.surface,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(AppRadius.lg),
-        ),
-        title: Row(
-          children: [
-            const Icon(Icons.system_update, color: Color(0xFF4CAF50), size: 24),
-            const SizedBox(width: AppSpacing.sm),
-            Text(
-              ctx.tr('插件更新'),
-              style: TextStyle(color: colors.textPrimary, fontSize: 16),
-            ),
-          ],
-        ),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Container(
-              padding: const EdgeInsets.all(AppSpacing.md),
-              decoration: BoxDecoration(
-                color: colors.surfaceVariant,
-                borderRadius: BorderRadius.circular(AppRadius.md),
-              ),
-              child: Row(
-                children: [
-                  Icon(Icons.extension, color: colors.primary, size: 20),
-                  const SizedBox(width: AppSpacing.sm),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          result.plugin.name,
-                          style: TextStyle(
-                            fontSize: 14,
-                            fontWeight: FontWeight.w500,
-                            color: colors.textPrimary,
-                          ),
-                        ),
-                        Text(
-                          result.remoteVersion != null && result.remoteVersion != 'latest'
-                              ? 'v${result.plugin.version} → v${result.remoteVersion}'
-                              : ctx.tr('v${result.plugin.version} → 可更新'),
-                          style: TextStyle(
-                            fontSize: 12,
-                            color: const Color(0xFF4CAF50),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ],
-              ),
-            ),
-            if (result.remoteCode != null &&
-                result.remoteCode!.isNotEmpty &&
-                result.remoteCode != result.remoteVersion) ...[
-              const SizedBox(height: AppSpacing.sm),
-              Container(
-                width: double.infinity,
-                padding: const EdgeInsets.all(AppSpacing.md),
-                decoration: BoxDecoration(
-                  color: colors.surfaceVariant,
-                  borderRadius: BorderRadius.circular(AppRadius.md),
-                ),
-                child: Text(
-                  result.remoteCode!,
-                  style: TextStyle(
-                    fontSize: 12,
-                    color: colors.textHint,
-                  ),
-                ),
               ),
             ],
-            const SizedBox(height: AppSpacing.md),
-            Text(
-              result.remoteVersion != null && result.remoteVersion != 'latest'
-                  ? ctx.tr('发现新版本 v${result.remoteVersion}，是否更新？')
-                  : ctx.tr('插件有新版本可用，是否更新？'),
-              style: TextStyle(color: colors.textSecondary, fontSize: 14),
-            ),
-          ],
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: Text(ctx.tr('取消'), style: TextStyle(color: colors.textHint)),
-          ),
-          TextButton(
-            onPressed: () {
-              Navigator.pop(ctx);
-              _applyUpdate(result);
-            },
-            child: Text(
-              ctx.tr('更新'),
-              style: const TextStyle(
-                color: Color(0xFF4CAF50),
-                fontWeight: FontWeight.w600,
-              ),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Future<void> _applyUpdate(PluginUpdateResult result) async {
-    if (!mounted) return;
-    final colors = ref.read(themeColorsProvider);
-
-    // Show loading
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(context.tr('正在更新 ${result.plugin.name}...')),
-        backgroundColor: colors.primary,
-        behavior: SnackBarBehavior.floating,
-        duration: const Duration(seconds: 2),
-      ),
-    );
-
-    try {
-      // Uninstall old plugin
-      await ref.read(pluginsProvider.notifier).uninstallPlugin(result.plugin.id);
-
-      // Determine plugin type from the updateUrl or the existing plugin
-      final type = result.plugin.type;
-
-      // Download and install the new version from the updateUrl.
-      // Use result.updateUrl (from script notice or manual check) first,
-      // fallback to plugin.updateUrl.
-      final downloadUrl = result.updateUrl ?? result.plugin.updateUrl;
-      if (downloadUrl == null || downloadUrl.isEmpty) {
-        throw Exception(context.tr('无法获取插件更新地址'));
-      }
-
-      final pluginService = ref.read(pluginServiceProvider);
-      final newPlugin = await pluginService.downloadAndAddPlugin(
-        downloadUrl,
-        type,
-      );
-
-      ref.invalidate(pluginInitializedProvider);
-      ref.invalidate(pluginsProvider);
-
-      // Clear buffered update notice for this plugin so it doesn't
-      // show again after the page is reopened.
-      ref.read(pluginServiceProvider).clearBufferedUpdateNotice(result.plugin.id);
-
-      // Also clear the script-initiated update notice so the UI
-      // stops showing the update badge after the plugin is updated.
-      final currentNotices = ref.read(pluginScriptUpdateNoticesProvider);
-      final updatedNotices = currentNotices
-          .where((n) => n['pluginId'] != result.plugin.id)
-          .toList();
-      ref.read(pluginScriptUpdateNoticesProvider.notifier).state = updatedNotices;
-
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(
-              context.tr('"${newPlugin.name} v${newPlugin.version}" 更新成功'),
-              style: TextStyle(color: colors.textOnPrimary),
-            ),
-            backgroundColor: const Color(0xFF4CAF50),
-            behavior: SnackBarBehavior.floating,
           ),
         );
-        // Refresh update results
-        _checkAllUpdates();
-      }
-    } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(
-              context.tr('更新失败: ${PluginManagementPage.pluginErrorMessage(e)}'),
-            ),
-            backgroundColor: colors.error,
-            behavior: SnackBarBehavior.floating,
-          ),
-        );
-      }
-    }
+      },
+    );
   }
 }
 
-class _AddPluginSheet extends StatefulWidget {
-  final ThemeColors colors;
-  final WidgetRef ref;
+/// 统一的插件更新提示，既可由插件脚本的 `updateAlert` 生成，
+/// 也可由设置页按 `updateUrl` 检查远程版本后生成。
+class _PluginUpdatePrompt {
+  const _PluginUpdatePrompt({
+    required this.pluginId,
+    required this.title,
+    required this.content,
+    this.currentVersion,
+    this.newVersion,
+    this.url,
+  });
 
-  const _AddPluginSheet({required this.colors, required this.ref});
+  factory _PluginUpdatePrompt.fromNotice(Map<String, dynamic> notice) {
+    final data = notice['data'] is Map
+        ? Map<String, dynamic>.from(notice['data'] as Map)
+        : <String, dynamic>{};
+    final pluginName = notice['pluginName']?.toString() ?? tr('插件');
+    final content = data['content'] ??
+        data['log'] ??
+        data['message'] ??
+        data['updateMsg'] ??
+        tr('发现新版本');
+    return _PluginUpdatePrompt(
+      pluginId: notice['pluginId']?.toString() ??
+          notice['pluginName']?.toString() ??
+          pluginName,
+      title: data['title']?.toString() ?? "$pluginName ${tr('有新版本可用')}",
+      content: content.toString(),
+      currentVersion: (notice['pluginVersion'] ?? data['currentVersion'])
+          ?.toString(),
+      newVersion: data['version']?.toString(),
+      url: _validUpdateUrl(data['url'] ?? data['updateUrl']),
+    );
+  }
 
-  @override
-  State<_AddPluginSheet> createState() => _AddPluginSheetState();
+  factory _PluginUpdatePrompt.fromResult(PluginUpdateResult result) {
+    return _PluginUpdatePrompt(
+      pluginId: result.plugin.id,
+      title: "${result.plugin.name} ${tr('有新版本可用')}",
+      content: tr('发现新版本，可前往下载地址获取更新。'),
+      currentVersion: result.plugin.version,
+      newVersion: result.remoteVersion,
+      url: _validUpdateUrl(result.updateUrl),
+    );
+  }
+
+  final String pluginId;
+  final String title;
+  final String content;
+  final String? currentVersion;
+  final String? newVersion;
+  final String? url;
+
+  bool get hasUrl => url != null && url!.isNotEmpty;
+
+  String get versionText {
+    final current = currentVersion?.trim() ?? '';
+    final next = newVersion?.trim() ?? '';
+    if (current.isNotEmpty && next.isNotEmpty && current != next) {
+      return 'v$current → v$next';
+    }
+    if (next.isNotEmpty) return 'v$next';
+    return '';
+  }
+
+  static String? _validUpdateUrl(Object? value) {
+    final text = value?.toString().trim() ?? '';
+    if (text.isEmpty) return null;
+    final uri = Uri.tryParse(text);
+    if (uri == null ||
+        (uri.scheme != 'http' && uri.scheme != 'https') ||
+        uri.host.isEmpty) {
+      return null;
+    }
+    return text;
+  }
 }
 
-class _AddPluginSheetState extends State<_AddPluginSheet> {
-  int _selectedTab = 0;
-  String _pluginType = 'cr';
-  final _urlController = TextEditingController();
-  bool _isLoading = false;
+class _PluginRow {
+  _PluginRow({
+    required this.key,
+    required this.pluginId,
+    this.plugin,
+    this.guest,
+    this.adapter,
+    required this.name,
+    required this.version,
+    required this.author,
+    required this.description,
+    required this.sources,
+    required this.enabled,
+    this.error,
+    this.parentName,
+    this.isLegacy = false,
+    this.runtime = 'v2',
+  });
 
-  @override
-  void dispose() {
-    _urlController.dispose();
-    super.dispose();
-  }
+  final String key;
+  final String pluginId;
+  final PluginInfo? plugin;
+  final GuestInfo? guest;
+  final V2GuestAdapter? adapter;
+  final String name;
+  final String version;
+  final String author;
+  final String description;
+  final List<PluginSource> sources;
+  final bool enabled;
+  final String? error;
+  final String? parentName;
+  final bool isLegacy;
 
-  @override
-  Widget build(BuildContext context) {
-    final colors = widget.colors;
+  /// 插件运行时版本（`v2` / `v3`），仅 Ceru 插件有意义。
+  /// Guest（洛雪音源）行继承父兼容环境的运行时，用于把操作路由到正确的服务。
+  final String runtime;
+  bool get isGuest => guest != null;
+  bool get isV3 => runtime == 'v3';
+}
 
-    return SafeArea(
-      child: Padding(
-        padding: EdgeInsets.only(
-          bottom: MediaQuery.of(context).viewInsets.bottom,
-        ),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            const SizedBox(height: AppSpacing.md),
-            Container(
-              width: 40,
-              height: 4,
-              decoration: BoxDecoration(
-                color: colors.divider,
-                borderRadius: BorderRadius.circular(2),
-              ),
-            ),
-            const SizedBox(height: AppSpacing.md),
-            Text(
-              context.tr('添加插件'),
-              style: TextStyle(
-                fontSize: 16,
-                fontWeight: FontWeight.w600,
-                color: colors.textPrimary,
-              ),
-            ),
-            const SizedBox(height: AppSpacing.xs),
-            Text(
-              context.tr('支持澜音(cr)和洛雪(lx)格式的JS插件'),
-              style: TextStyle(fontSize: 12, color: colors.textHint),
-            ),
-            const SizedBox(height: AppSpacing.md),
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: AppSpacing.lg),
-              child: Row(
-                children: [
-                  Expanded(
-                    child: GestureDetector(
-                      onTap: () => setState(() => _selectedTab = 0),
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(vertical: 10),
-                        decoration: BoxDecoration(
-                          color: _selectedTab == 0
-                              ? colors.primary.withValues(alpha: 0.1)
-                              : Colors.transparent,
-                          borderRadius: BorderRadius.circular(AppRadius.full),
-                          border: Border.all(
-                            color: _selectedTab == 0
-                                ? colors.primary
-                                : colors.divider,
-                          ),
-                        ),
-                        child: Text(
-                          context.tr('从文件导入'),
-                          textAlign: TextAlign.center,
-                          style: TextStyle(
-                            fontSize: 13,
-                            fontWeight: FontWeight.w500,
-                            color: _selectedTab == 0
-                                ? colors.primary
-                                : colors.textSecondary,
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: AppSpacing.md),
-                  Expanded(
-                    child: GestureDetector(
-                      onTap: () => setState(() => _selectedTab = 1),
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(vertical: 10),
-                        decoration: BoxDecoration(
-                          color: _selectedTab == 1
-                              ? colors.primary.withValues(alpha: 0.1)
-                              : Colors.transparent,
-                          borderRadius: BorderRadius.circular(AppRadius.full),
-                          border: Border.all(
-                            color: _selectedTab == 1
-                                ? colors.primary
-                                : colors.divider,
-                          ),
-                        ),
-                        child: Text(
-                          context.tr('从URL下载'),
-                          textAlign: TextAlign.center,
-                          style: TextStyle(
-                            fontSize: 13,
-                            fontWeight: FontWeight.w500,
-                            color: _selectedTab == 1
-                                ? colors.primary
-                                : colors.textSecondary,
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-            const SizedBox(height: AppSpacing.md),
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: AppSpacing.lg),
-              child: Row(
-                children: [
-                  Text(
-                    context.tr('插件类型：'),
-                    style: TextStyle(fontSize: 13, color: colors.textSecondary),
-                  ),
-                  const SizedBox(width: AppSpacing.md),
-                  _buildTypeChip(context.tr('澜音 (cr)'), 'cr', colors),
-                  const SizedBox(width: AppSpacing.sm),
-                  _buildTypeChip(context.tr('洛雪 (lx)'), 'lx', colors),
-                ],
-              ),
-            ),
-            const SizedBox(height: AppSpacing.md),
-            if (_selectedTab == 0)
-              _buildFileImportTab(colors)
-            else
-              _buildUrlDownloadTab(colors),
-            const SizedBox(height: AppSpacing.lg),
-          ],
-        ),
-      ),
-    );
-  }
+class _ImportFormat {
+  const _ImportFormat(this.value, this.label);
+  final String value;
+  final String label;
+}
 
-  Widget _buildTypeChip(String label, String type, ThemeColors colors) {
-    final isSelected = _pluginType == type;
-    return GestureDetector(
-      onTap: () => setState(() => _pluginType = type),
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-        decoration: BoxDecoration(
-          color: isSelected ? colors.primary : colors.surfaceVariant,
-          borderRadius: BorderRadius.circular(AppRadius.full),
-        ),
-        child: Text(
-          label,
-          style: TextStyle(
-            fontSize: 12,
-            fontWeight: FontWeight.w500,
-            color: isSelected ? colors.textOnPrimary : colors.textSecondary,
-          ),
-        ),
-      ),
-    );
-  }
+class _PermissionItem {
+  const _PermissionItem(this.key, this.name, this.reason);
+  final String key;
+  final String name;
+  final String reason;
+}
 
-  Widget _buildFileImportTab(ThemeColors colors) {
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: AppSpacing.lg),
-      child: Column(
-        children: [
-          Container(
-            width: double.infinity,
-            padding: const EdgeInsets.all(AppSpacing.xl),
-            decoration: BoxDecoration(
-              color: colors.surfaceVariant,
-              borderRadius: BorderRadius.circular(AppRadius.lg),
-              border: Border.all(
-                color: colors.divider,
-                style: BorderStyle.solid,
-              ),
-            ),
-            child: Column(
-              children: [
-                Icon(
-                  Icons.upload_file,
-                  size: 40,
-                  color: colors.primary.withValues(alpha: 0.6),
-                ),
-                const SizedBox(height: AppSpacing.md),
-                Text(
-                  context.tr(
-                    '选择 ${_pluginType == 'lx' ? '洛雪' : '澜音'} 格式的 .js 插件文件',
-                  ),
-                  textAlign: TextAlign.center,
-                  style: TextStyle(fontSize: 13, color: colors.textSecondary),
-                ),
-                const SizedBox(height: AppSpacing.xs),
-                Text(
-                  context.tr(
-                    _pluginType == 'cr'
-                        ? '代码中需包含 cerumusic 关键字'
-                        : '代码中需包含 lx 关键字',
-                  ),
-                  style: TextStyle(fontSize: 11, color: colors.textHint),
-                ),
-              ],
-            ),
-          ),
-          const SizedBox(height: AppSpacing.md),
-          SizedBox(
-            width: double.infinity,
-            child: ElevatedButton.icon(
-              onPressed: _isLoading ? null : _handleFileImport,
-              icon: const Icon(Icons.folder_open, size: 18),
-              label: Text(context.tr('选择文件')),
-              style: ElevatedButton.styleFrom(
-                backgroundColor: colors.primary,
-                foregroundColor: colors.textOnPrimary,
-                padding: const EdgeInsets.symmetric(vertical: 12),
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(AppRadius.full),
-                ),
-              ),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildUrlDownloadTab(ThemeColors colors) {
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: AppSpacing.lg),
-      child: Column(
-        children: [
-          TextField(
-            controller: _urlController,
-            style: TextStyle(fontSize: 14, color: colors.textPrimary),
-            decoration: InputDecoration(
-              hintText: context.tr('输入插件JS文件的URL地址'),
-              hintStyle: TextStyle(fontSize: 13, color: colors.textHint),
-              prefixIcon: Icon(Icons.link, color: colors.textHint, size: 20),
-              suffixIcon: _urlController.text.isNotEmpty
-                  ? IconButton(
-                      icon: Icon(Icons.clear, color: colors.textHint, size: 18),
-                      onPressed: () {
-                        _urlController.clear();
-                        setState(() {});
-                      },
-                    )
-                  : IconButton(
-                      icon: Icon(
-                        Icons.content_paste,
-                        color: colors.primary,
-                        size: 18,
-                      ),
-                      tooltip: context.tr('粘贴链接'),
-                      onPressed: _pasteFromClipboard,
-                    ),
-              filled: true,
-              fillColor: colors.surfaceVariant,
-              border: OutlineInputBorder(
-                borderRadius: BorderRadius.circular(AppRadius.full),
-                borderSide: BorderSide.none,
-              ),
-              focusedBorder: OutlineInputBorder(
-                borderRadius: BorderRadius.circular(AppRadius.full),
-                borderSide: BorderSide(color: colors.primary),
-              ),
-              contentPadding: const EdgeInsets.symmetric(
-                horizontal: 16,
-                vertical: 12,
-              ),
-            ),
-            keyboardType: TextInputType.url,
-            onChanged: (_) => setState(() {}),
-          ),
-          const SizedBox(height: AppSpacing.sm),
-          Text(
-            context.tr(
-              '支持 HTTP/HTTPS 链接和 GitHub 仓库链接，将自动下载并校验插件格式',
-            ),
-            style: TextStyle(fontSize: 11, color: colors.textHint),
-          ),
-          const SizedBox(height: AppSpacing.md),
-          SizedBox(
-            width: double.infinity,
-            child: ElevatedButton.icon(
-              onPressed: _isLoading ? null : _handleUrlDownload,
-              icon: _isLoading
-                  ? const SizedBox(
-                      width: 16,
-                      height: 16,
-                      child: CircularProgressIndicator(
-                        strokeWidth: 2,
-                        color: Colors.white,
-                      ),
-                    )
-                  : const Icon(Icons.cloud_download, size: 18),
-              label: Text(
-                _isLoading ? context.tr('下载中...') : context.tr('下载并安装'),
-              ),
-              style: ElevatedButton.styleFrom(
-                backgroundColor: colors.primary,
-                foregroundColor: colors.textOnPrimary,
-                padding: const EdgeInsets.symmetric(vertical: 12),
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(AppRadius.full),
-                ),
-              ),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Future<void> _handleFileImport() async {
-    setState(() => _isLoading = true);
-    try {
-      final plugin = await widget.ref
-          .read(pluginsProvider.notifier)
-          .selectAndAddPlugin(_pluginType);
-      if (mounted) {
-        Navigator.pop(context);
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(context.tr('"${plugin.name} v${plugin.version}" 安装成功')),
-            backgroundColor: widget.colors.primary,
-            behavior: SnackBarBehavior.floating,
-          ),
-        );
-      }
-    } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(PluginManagementPage.pluginErrorMessage(e)),
-            backgroundColor: widget.colors.error,
-            behavior: SnackBarBehavior.floating,
-          ),
-        );
-      }
-    } finally {
-      if (mounted) setState(() => _isLoading = false);
-    }
-  }
-
-  Future<void> _pasteFromClipboard() async {
-    try {
-      final data = await Clipboard.getData(Clipboard.kTextPlain);
-      if (data?.text != null && data!.text!.isNotEmpty) {
-        _urlController.text = data.text!;
-        setState(() {});
-      }
-    } catch (_) {
-      // Ignore clipboard access errors
-    }
-  }
-
-  Future<void> _handleUrlDownload() async {
-    final url = _urlController.text.trim();
-    if (url.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(context.tr('请输入URL地址')),
-          backgroundColor: widget.colors.error,
-          behavior: SnackBarBehavior.floating,
-        ),
-      );
-      return;
-    }
-
-    // Basic URL format validation
-    if (!url.startsWith('http://') && !url.startsWith('https://')) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(context.tr('请输入有效的HTTP/HTTPS链接')),
-          backgroundColor: widget.colors.error,
-          behavior: SnackBarBehavior.floating,
-        ),
-      );
-      return;
-    }
-
-    setState(() => _isLoading = true);
-    try {
-      final plugin = await widget.ref
-          .read(pluginsProvider.notifier)
-          .downloadAndAddPlugin(url, _pluginType);
-      if (mounted) {
-        Navigator.pop(context);
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(context.tr('"${plugin.name} v${plugin.version}" 安装成功')),
-            backgroundColor: widget.colors.primary,
-            behavior: SnackBarBehavior.floating,
-          ),
-        );
-      }
-    } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(PluginManagementPage.pluginErrorMessage(e)),
-            backgroundColor: widget.colors.error,
-            behavior: SnackBarBehavior.floating,
-          ),
-        );
-      }
-    } finally {
-      if (mounted) setState(() => _isLoading = false);
-    }
-  }
+Color _parseColor(String? hex, Color fallback) {
+  if (hex == null) return fallback;
+  var value = hex.replaceAll('#', '');
+  if (value.length == 6) value = 'FF$value';
+  final parsed = int.tryParse(value, radix: 16);
+  return parsed == null ? fallback : Color(parsed);
 }

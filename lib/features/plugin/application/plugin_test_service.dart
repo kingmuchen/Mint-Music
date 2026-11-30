@@ -94,8 +94,8 @@ class PluginTestReport {
 /// 1. 优先通过该插件宿主搜索（与启用后实际播放路径一致，保留完整 LX
 ///    元数据供 musicUrl 解析），按相似度取前几条候选曲目；
 /// 2. 对每个音质走与真实播放**完全一致**的解析路径
-///    （`getMusicUrlResultCandidates`：kw 源优先内置解析并带提示音/时长
-///    过滤，其它源由被测插件解析），逐个候选 URL 探测；
+///    （`getMusicUrlResultCandidates`：所有源均由被测插件解析，kw 源额外
+///    过滤提示音/时长），逐个候选 URL 探测；
 /// 3. 用临时 just_audio 播放器加载链接验证实际可播放（kw 源与真实播放
 ///    共用同一套时长校验，其它源仅拦截明显试听提示音）；
 /// 4. 候选曲目按相似度依次尝试，失败自动重试并递增退避，吸收 CDN 限流、
@@ -112,7 +112,7 @@ class PluginTestService {
   }) : _manager = manager,
        _pluginService = pluginService;
 
-  /// 搜索兜底超时（宿主 search 内层为 45s，内置源搜索也由此兜底）。
+  /// 搜索兜底超时（宿主 search 内层为 45s，v2 Provider 搜索也由此兜底）。
   static const _searchTimeout = Duration(seconds: 50);
 
   /// 链接解析超时：放宽以容纳插件冷启动与其内部多接口重试。
@@ -262,12 +262,9 @@ class PluginTestService {
       source.searchError = tr('搜索失败');
     }
 
-    // Long-running/resolver-only LX sources may not implement search at all,
-    // or may return an envelope that has no exact text match. Use a reliable
-    // built-in source only to obtain the test song metadata, then rebase it to
-    // the target source and send it through the target plugin's musicUrl
-    // resolver. This mirrors real playback, where search and URL resolving
-    // are separate capabilities.
+    // 只解析 URL 的插件可能没有搜索实现，或结果里没有精确匹配。此时从已安装
+    // 插件声明的其它音源取参考元数据，再 rebase 到目标音源走其 musicUrl
+    // 解析，保持与真实播放一致：搜索与 URL 解析是两种独立能力。
     if (matches.isEmpty) {
       matches = await _findReferenceMatches(
         searchKeyword,
@@ -277,12 +274,15 @@ class PluginTestService {
       usedReferenceSearch = matches.isNotEmpty;
     }
 
-    // 如果当前音源的参考搜索也失败，尝试使用其他可用的内置源作为参考。
+    // 如果当前音源的参考搜索也失败，尝试使用其他已安装音源的插件作为参考。
     // 某些 LX 插件（如长青、念心等）可能不实现 search，但通过插件宿主
     // 的 searchWithHandler 仍能返回结果。若插件搜索也为空，尝试用 wy 等
-    // 稳定内置源获取测试歌曲元数据，然后通过插件的 musicUrl 解析器验证。
+    // 有插件提供搜索的音源获取测试歌曲元数据，再用目标插件的 musicUrl 解析器验证。
     if (matches.isEmpty) {
-      const fallbackSources = ['wy', 'kw', 'kg', 'tx', 'mg'];
+      final fallbackSources = _manager
+          .getPluginSupportedSources()
+          .map((source) => source.id)
+          .toList();
       for (final fbId in fallbackSources) {
         if (fbId == source.sourceId) continue;
         matches = await _findReferenceMatches(
@@ -347,8 +347,8 @@ class PluginTestService {
       quality.note = attempt > 1 ? tr('重试中…') : null;
       onChanged?.call();
 
-      // 与真实播放完全一致的解析路径：kw 源优先内置解析（含随机账号重试
-      // 与提示音/时长过滤），其它源由被测插件解析；候选 URL 逐个探测。
+      // 与真实播放完全一致的解析路径：所有源均由被测插件解析（kw 源额外
+      // 过滤提示音/时长）；候选 URL 逐个探测。
       // 候选曲目按相似度依次尝试，换歌可吸收搜索排序抖动导致的选曲差异。
       for (final match in matches) {
         if (_isCancelled(isCancelled)) return;
@@ -478,7 +478,7 @@ class PluginTestService {
       var fetchedSongs = <Song>[];
       try {
         fetchedSongs = await _manager
-            .searchBuiltIn(searchKeyword, sourceId: sourceId, limit: 15)
+            .searchViaProvider(searchKeyword, sourceId: sourceId, limit: 15)
             .timeout(const Duration(seconds: 12));
       } catch (e) {
         print('[PluginTest] 同平台参考搜索失败 source=$sourceId: $e');

@@ -4,7 +4,6 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:go_router/go_router.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:url_launcher/url_launcher.dart';
@@ -20,6 +19,7 @@ import '../application/update_providers.dart';
 import '../data/settings_service.dart';
 import '../data/update_service.dart';
 import 'update_dialog.dart';
+import 'plugin_management_page.dart';
 import '../../player/application/desktop_lyric_controller.dart';
 import '../../player/application/desktop_lyric_sync.dart';
 import '../../player/domain/models/desktop_lyric_settings.dart';
@@ -284,6 +284,10 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     // Only build the active category to avoid constructing all 6 categories
     // (and their heavy providers like plugins, directory scanning, etc.) on
     // first render, which causes a noticeable delay when navigating here.
+    final child = _buildContentForCategory(_activeCategory);
+    // 插件管理页自带可滚动列表与 TabBarView，需要固定高度，不能塞进
+    // SingleChildScrollView（否则 TabBarView 会拿到无界高度而报错）。
+    if (_activeCategory == SettingsCategory.plugins) return child;
     return SingleChildScrollView(
       padding: EdgeInsets.fromLTRB(
         ResponsiveLayout.horizontalPadding(context),
@@ -291,7 +295,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
         ResponsiveLayout.horizontalPadding(context),
         AppSpacing.xxxl,
       ),
-      child: _buildContentForCategory(_activeCategory),
+      child: child,
     );
   }
 
@@ -302,7 +306,8 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
       case SettingsCategory.playback:
         return const _PlaybackContent();
       case SettingsCategory.plugins:
-        return const _PluginsContent();
+        // 直接嵌入插件管理页（插件管理 / 能力分配 双标签），不再经过中间卡片。
+        return const PluginManagementPage(embedded: true);
       case SettingsCategory.musicSource:
         return const _MusicSourceContent();
       case SettingsCategory.storage:
@@ -547,19 +552,71 @@ class _AppearanceContent extends ConsumerWidget {
   const _AppearanceContent();
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final colors = ref.watch(themeColorsProvider);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        _buildThemeGroup(context, ref, colors),
-        _buildDesktopLyricGroup(context, ref, colors),
-        _buildBackgroundModeGroup(context, ref, colors),
-        _buildPerformanceGroup(context, ref, colors),
+        // 首屏分组同步构建，其余分组延后一帧：外观页仅「桌面歌词」一组就有
+        // 十几行开关和 4 个滑块，全部和页面切换挤在同一帧会明显掉帧。
+        _SettingsSection(
+          builder: _AppearanceSections.theme,
+          deferred: false,
+        ),
+        _SettingsSection(builder: _AppearanceSections.desktopLyric),
+        _SettingsSection(builder: _AppearanceSections.backgroundMode),
+        _SettingsSection(builder: _AppearanceSections.performance),
       ],
     );
   }
+}
 
-  Widget _buildThemeGroup(
+typedef _SettingsSectionBuilder =
+    Widget Function(BuildContext context, WidgetRef ref, ThemeColors colors);
+
+/// 设置页里的一个分组槽位。
+///
+/// 每个分组单独构建（独立 [Consumer]）：修改某个开关只重建该分组，
+/// 而不是整页（外观页里「基础外观」有 4 行开关、「桌面歌词」有 4 个滑块）。
+/// [deferred] 的分组会在下一帧才构建，把长页面的首帧构建拆成两帧，
+/// 避免进入设置页的那一帧超时掉帧。
+class _SettingsSection extends StatefulWidget {
+  const _SettingsSection({required this.builder, this.deferred = true});
+
+  final _SettingsSectionBuilder builder;
+
+  /// true：首帧先占位，下一帧再构建真实内容（用于首屏之外的分组）。
+  final bool deferred;
+
+  @override
+  State<_SettingsSection> createState() => _SettingsSectionState();
+}
+
+class _SettingsSectionState extends State<_SettingsSection> {
+  late bool _ready = !widget.deferred;
+
+  @override
+  void initState() {
+    super.initState();
+    if (_ready) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) setState(() => _ready = true);
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (!_ready) return const SizedBox.shrink();
+    return RepaintBoundary(
+      child: Consumer(
+        builder: (context, ref, _) =>
+            widget.builder(context, ref, ref.watch(themeColorsProvider)),
+      ),
+    );
+  }
+}
+
+/// 外观设置的各个分组（静态方法：由 [_SettingsSection] 单独调度构建）。
+abstract final class _AppearanceSections {
+  static Widget theme(
     BuildContext context,
     WidgetRef ref,
     ThemeColors colors,
@@ -721,7 +778,7 @@ class _AppearanceContent extends ConsumerWidget {
     );
   }
 
-  void _showThemeColorPicker(
+  static void _showThemeColorPicker(
     BuildContext context,
     ThemeColors colors,
     List<(String, String)> presetColors,
@@ -818,7 +875,7 @@ class _AppearanceContent extends ConsumerWidget {
     );
   }
 
-  Widget _buildBackgroundModeGroup(
+  static Widget backgroundMode(
     BuildContext context,
     WidgetRef ref,
     ThemeColors colors,
@@ -881,7 +938,7 @@ class _AppearanceContent extends ConsumerWidget {
     );
   }
 
-  Widget _buildPerformanceGroup(
+  static Widget performance(
     BuildContext context,
     WidgetRef ref,
     ThemeColors colors,
@@ -954,7 +1011,7 @@ class _AppearanceContent extends ConsumerWidget {
     );
   }
 
-  Widget _buildDesktopLyricGroup(
+  static Widget desktopLyric(
     BuildContext context,
     WidgetRef ref,
     ThemeColors colors,
@@ -2403,95 +2460,6 @@ class _PlaybackContent extends ConsumerWidget {
   }
 }
 
-// ==================== Plugins ====================
-
-class _PluginsContent extends ConsumerWidget {
-  const _PluginsContent();
-  @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    final colors = ref.watch(themeColorsProvider);
-    final pluginsAsync = ref.watch(pluginsProvider);
-    return _SettingGroup(
-      title: '插件管理',
-      subtitle: '管理和配置应用插件，扩展音乐播放器功能',
-      colors: colors,
-      children: [
-        _SettingRow(
-          icon: Icons.extension,
-          title: '管理插件',
-          subtitle: '查看和管理已安装的插件',
-          trailing: Icon(Icons.chevron_right, size: 18, color: colors.textHint),
-          colors: colors,
-          onTap: () => context.push('/plugin-management'),
-        ),
-        _SettingDivider(colors: colors),
-        pluginsAsync.when(
-          data: (plugins) {
-            if (plugins.isEmpty)
-              return _SettingRow(
-                icon: Icons.add_circle_outline,
-                title: '添加插件',
-                subtitle: '暂无已安装的插件',
-                trailing: Icon(
-                  Icons.chevron_right,
-                  size: 18,
-                  color: colors.textHint,
-                ),
-                colors: colors,
-                onTap: () => context.push('/plugin-management'),
-              );
-            return Column(
-              children: plugins
-                  .take(3)
-                  .map(
-                    (plugin) => Column(
-                      children: [
-                        _SettingRow(
-                          icon: Icons.extension,
-                          title: plugin.name,
-                          subtitle:
-                              'v${plugin.version} · ${plugin.isEnabled ? "已启用" : "已禁用"}',
-                          trailing: Icon(
-                            Icons.chevron_right,
-                            size: 18,
-                            color: colors.textHint,
-                          ),
-                          colors: colors,
-                          onTap: () => context.push('/plugin-management'),
-                        ),
-                        if (plugin != plugins.last)
-                          _SettingDivider(colors: colors),
-                      ],
-                    ),
-                  )
-                  .toList(),
-            );
-          },
-          loading: () => const Padding(
-            padding: EdgeInsets.all(AppSpacing.md),
-            child: Center(
-              child: SizedBox(
-                width: 16,
-                height: 16,
-                child: CircularProgressIndicator(strokeWidth: 2),
-              ),
-            ),
-          ),
-          error: (error, stack) => _SettingRow(
-            icon: Icons.error_outline,
-            title: '加载失败',
-            subtitle: '点击重试',
-            trailing: Icon(Icons.refresh, size: 18, color: colors.textHint),
-            colors: colors,
-            onTap: () =>
-                ProviderScope.containerOf(context).invalidate(pluginsProvider),
-          ),
-        ),
-      ],
-    );
-  }
-}
-
 // ==================== Music Source ====================
 
 class _MusicSourceContent extends ConsumerWidget {
@@ -2502,18 +2470,57 @@ class _MusicSourceContent extends ConsumerWidget {
     final musicSource = ref.watch(musicSourceProvider);
     final sourceQuality = ref.watch(sourceQualityProvider);
     final globalQuality = ref.watch(globalQualityProvider);
-    // 与全屏播放页保持一致：音质列表动态取插件声明的音质，插件未声明时回退内置默认
+    // 与全屏播放页保持一致：音质列表只取插件声明，插件未声明时不显示音质选项
     final musicSourceManager = ref.watch(musicSourceManagerProvider);
-    final allSources = ['网易云', 'QQ音乐', '酷狗', '酷我', '咪咕'];
-    final currentQuality = sourceQuality[musicSource] ?? '320k';
+    final pluginSources = ref.watch(pluginSupportedSourcesProvider);
+    ref.watch(pluginInitializedProvider);
+    ref.watch(v2PluginInitializedProvider);
+    ref.watch(v2RoutingRevisionProvider);
+    final v2 = ref.read(pluginServiceProvider).v2;
+    String sourceIdForName(String name) {
+      for (final source in pluginSources) {
+        final displayName = kSourceIdToName[source.id] ?? source.name;
+        if (displayName == name || source.name == name) return source.id;
+      }
+      return kSourceNameToId[name] ?? name;
+    }
+
+    // 音源列表完全由已安装/启用的插件提供；无插件时为空（对齐 CeruMusic）。
+    final allSources = <String>[];
+    for (final source in pluginSources) {
+      final name = kSourceIdToName[source.id] ?? source.name;
+      if (name.isNotEmpty && !allSources.contains(name)) allSources.add(name);
+    }
+    final currentSourceId = sourceIdForName(musicSource);
     final supportedQualities = musicSourceManager.getSupportedQualitiesForSourceId(
-      kSourceNameToId[musicSource] ?? 'wy',
+      currentSourceId,
     );
+    final savedQuality = sourceQuality[musicSource] ?? '320k';
+    final currentQuality = supportedQualities.contains(savedQuality)
+        ? savedQuality
+        : supportedQualities.isNotEmpty
+            ? supportedQualities.last
+            : savedQuality;
     final qualityDisplayNames = supportedQualities
         .map((q) => getQualityDisplayName(q))
         .toList();
     final currentQualityDisplay = getQualityDisplayName(currentQuality);
     final globalQualityDisplay = getQualityDisplayName(globalQuality);
+    final v3Service = ref.read(pluginServiceProvider).v3;
+    final v2Implementations = v2.providerImplementations(currentSourceId);
+    final v3Implementations = v3Service.hostsFor(currentSourceId);
+    // 「平台实现」需要同时列出 v2 与 v3 插件，同一插件只出现一次。
+    final implementationNames = <String, String>{
+      for (final h in v2Implementations) h.pluginId: h.manifest.name,
+      for (final h in v3Implementations) h.pluginId: h.manifest.name,
+    };
+    final implementationOwnerId =
+        v2.providerOwner(currentSourceId) ?? v3Service.providerOwner(currentSourceId);
+    String implementationName(String id) =>
+        implementationNames[id] ?? context.tr('自动');
+    final implementationDisplay = implementationName(
+        implementationOwnerId ??
+            (implementationNames.isNotEmpty ? implementationNames.keys.first : ''));
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -2551,6 +2558,67 @@ class _MusicSourceContent extends ConsumerWidget {
                 },
               ),
             ),
+            if (implementationNames.length > 1) ...[
+              _SettingDivider(colors: colors),
+              _SettingRow(
+                icon: Icons.account_tree_outlined,
+                title: '平台实现',
+                subtitle: context.tr('同一平台由多个插件提供时选择实现'),
+                trailing: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 150),
+                      child: Text(
+                        implementationDisplay,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(fontSize: 12, color: colors.textHint),
+                      ),
+                    ),
+                    const SizedBox(width: 4),
+                    Icon(Icons.chevron_right, size: 18, color: colors.textHint),
+                  ],
+                ),
+                colors: colors,
+                onTap: () => _showBottomPicker(
+                  context,
+                  colors,
+                  '平台实现',
+                  [
+                    context.tr('自动'),
+                    ...implementationNames.values,
+                  ],
+                  implementationDisplay,
+                  (value) async {
+                    final autoLabel = context.tr('自动');
+                    String? selected;
+                    if (value != autoLabel) {
+                      for (final entry in implementationNames.entries) {
+                        if (entry.value == value) {
+                          selected = entry.key;
+                          break;
+                        }
+                      }
+                    }
+                    try {
+                      // 先清空两代实现，再写入被选中的那一个，避免两个插件同时抢占同一平台。
+                      await v2.selectProviderOwner(currentSourceId, null);
+                      await v3Service.selectProviderOwner(currentSourceId, null);
+                      if (selected != null) {
+                        final isV3 = v3Implementations.any((h) => h.pluginId == selected);
+                        if (isV3) {
+                          await v3Service.selectProviderOwner(currentSourceId, selected);
+                        } else {
+                          await v2.selectProviderOwner(currentSourceId, selected);
+                        }
+                      }
+                      ref.read(v2RoutingRevisionProvider.notifier).state++;
+                    } catch (_) {}
+                  },
+                ),
+              ),
+            ],
             _SettingDivider(colors: colors),
             _SettingRow(
               icon: Icons.high_quality,
@@ -2617,7 +2685,7 @@ class _MusicSourceContent extends ConsumerWidget {
                 for (final src in allSources) {
                   allQualityIds.addAll(
                     musicSourceManager.getSupportedQualitiesForSourceId(
-                      kSourceNameToId[src] ?? 'wy',
+                      sourceIdForName(src),
                     ),
                   );
                 }
@@ -2660,7 +2728,7 @@ class _MusicSourceContent extends ConsumerWidget {
                   for (final src in allSources) {
                     final supported = musicSourceManager
                         .getSupportedQualitiesForSourceId(
-                          kSourceNameToId[src] ?? 'wy',
+                          sourceIdForName(src),
                         );
                     if (supported.contains(globalQuality)) {
                       updated[src] = globalQuality;
