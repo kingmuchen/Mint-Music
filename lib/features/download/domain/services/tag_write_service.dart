@@ -22,7 +22,9 @@ class TagWriteService {
     if (!await file.exists()) return;
     if (!_isAudioFile(songPath)) return;
 
-    debugPrint('[TagWriteService] processSongFiles: path=$songPath, basicInfo=$basicInfo, cover=$cover, lyrics=$lyrics, downloadLyrics=$downloadLyrics, lyricFormat=$lyricFormat');
+    debugPrint(
+      '[TagWriteService] processSongFiles: path=$songPath, basicInfo=$basicInfo, cover=$cover, lyrics=$lyrics, downloadLyrics=$downloadLyrics, lyricFormat=$lyricFormat',
+    );
 
     final baseName = _baseNameWithoutExt(songPath);
     final dirName = file.parent.path;
@@ -34,7 +36,10 @@ class TagWriteService {
         try {
           final coverRes = await Dio().get<List<int>>(
             songInfo.coverUrl!,
-            options: Options(responseType: ResponseType.bytes, receiveTimeout: const Duration(seconds: 15)),
+            options: Options(
+              responseType: ResponseType.bytes,
+              receiveTimeout: const Duration(seconds: 8),
+            ),
           );
           final rawBytes = coverRes.data;
           if (rawBytes != null && rawBytes.isNotEmpty) {
@@ -45,7 +50,9 @@ class TagWriteService {
             );
             coverPath = '$dirName${Platform.pathSeparator}$baseName$coverExt';
             await File(coverPath).writeAsBytes(coverBytes!);
-            debugPrint('[TagWriteService] 封面已下载: $coverPath (${coverBytes!.length} bytes)');
+            debugPrint(
+              '[TagWriteService] 封面已下载: $coverPath (${coverBytes!.length} bytes)',
+            );
           }
         } catch (e) {
           debugPrint('[TagWriteService] 下载封面失败: $e');
@@ -96,7 +103,9 @@ class TagWriteService {
           : null;
 
       if (useArtwork) {
-        debugPrint('[TagWriteService] 写入标签+封面: title=$titleStr, artist=$artistStr, album=$albumStr, hasLyrics=${lrcToEmbed != null}, artworkSize=${coverBytes?.length}');
+        debugPrint(
+          '[TagWriteService] 写入标签+封面: title=$titleStr, artist=$artistStr, album=$albumStr, hasLyrics=${lrcToEmbed != null}, artworkSize=${coverBytes?.length}',
+        );
         await _writeTagsAndArtwork(
           songPath,
           title: titleStr,
@@ -107,7 +116,9 @@ class TagWriteService {
           artwork: coverBytes!,
         );
       } else if (useBasicInfo || lrcToEmbed != null) {
-        debugPrint('[TagWriteService] 写入标签: title=$titleStr, artist=$artistStr, album=$albumStr, hasLyrics=${lrcToEmbed != null}');
+        debugPrint(
+          '[TagWriteService] 写入标签: title=$titleStr, artist=$artistStr, album=$albumStr, hasLyrics=${lrcToEmbed != null}',
+        );
         await _writeTags(
           songPath,
           title: titleStr,
@@ -153,21 +164,27 @@ class TagWriteService {
       await _channel.invokeMethod<bool>('writeTags', args);
       debugPrint('[TagWriteService] _writeTags 成功');
     } on PlatformException catch (e) {
-      debugPrint('[TagWriteService] writeTags PlatformException: ${e.code} - ${e.message}');
+      debugPrint(
+        '[TagWriteService] writeTags PlatformException: ${e.code} - ${e.message}',
+      );
       rethrow;
     }
   }
 
   Future<void> _writeArtwork(String filePath, Uint8List artwork) async {
     try {
-      debugPrint('[TagWriteService] _writeArtwork: path=$filePath, size=${artwork.length}');
+      debugPrint(
+        '[TagWriteService] _writeArtwork: path=$filePath, size=${artwork.length}',
+      );
       await _channel.invokeMethod<bool>('writeArtwork', {
         'filePath': filePath,
         'artwork': artwork,
       });
       debugPrint('[TagWriteService] _writeArtwork 成功');
     } on PlatformException catch (e) {
-      debugPrint('[TagWriteService] writeArtwork PlatformException: ${e.code} - ${e.message}');
+      debugPrint(
+        '[TagWriteService] writeArtwork PlatformException: ${e.code} - ${e.message}',
+      );
       rethrow;
     }
   }
@@ -191,18 +208,30 @@ class TagWriteService {
         if (lyrics != null) 'lyrics': lyrics,
         if (artwork != null) 'artwork': artwork,
       };
-      debugPrint('[TagWriteService] _writeTagsAndArtwork args: filePath=$filePath, title=$title, artist=$artist, album=$album, albumArtist=$albumArtist, hasLyrics=${lyrics != null}, hasArtwork=${artwork != null}');
+      debugPrint(
+        '[TagWriteService] _writeTagsAndArtwork args: filePath=$filePath, title=$title, artist=$artist, album=$album, albumArtist=$albumArtist, hasLyrics=${lyrics != null}, hasArtwork=${artwork != null}',
+      );
       await _channel.invokeMethod<bool>('writeTagsAndArtwork', args);
       debugPrint('[TagWriteService] _writeTagsAndArtwork 成功');
     } on PlatformException catch (e) {
-      debugPrint('[TagWriteService] writeTagsAndArtwork PlatformException: ${e.code} - ${e.message}');
+      debugPrint(
+        '[TagWriteService] writeTagsAndArtwork PlatformException: ${e.code} - ${e.message}',
+      );
       rethrow;
     }
   }
 
   bool _isAudioFile(String filePath) {
     final ext = filePath.substring(filePath.lastIndexOf('.')).toLowerCase();
-    return ['.mp3', '.flac', '.wav', '.aac', '.m4a', '.ogg', '.wma'].contains(ext);
+    return [
+      '.mp3',
+      '.flac',
+      '.wav',
+      '.aac',
+      '.m4a',
+      '.ogg',
+      '.wma',
+    ].contains(ext);
   }
 
   String _baseNameWithoutExt(String filePath) {
@@ -231,7 +260,9 @@ class TagWriteService {
     if (contentType != null) {
       if (contentType.contains('image/png')) return '.png';
       if (contentType.contains('image/webp')) return '.webp';
-      if (contentType.contains('image/jpeg') || contentType.contains('image/jpg')) return '.jpg';
+      if (contentType.contains('image/jpeg') ||
+          contentType.contains('image/jpg'))
+        return '.jpg';
       if (contentType.contains('image/bmp')) return '.bmp';
     }
 
@@ -296,7 +327,9 @@ class TagWriteService {
 
       // 处理第一个标签之前的文本（QRC格式的第一个字在第一个标签之前）
       if (tagMatches.first.start > 0) {
-        final firstWordText = content.substring(0, tagMatches.first.start).trim();
+        final firstWordText = content
+            .substring(0, tagMatches.first.start)
+            .trim();
         if (firstWordText.isNotEmpty) {
           // 使用行开始时间作为第一个字的时间
           words.add(MapEntry(lineStartMs, firstWordText));
@@ -309,7 +342,9 @@ class TagWriteService {
 
         // 词文本在当前标签之后，下一个标签之前
         final textStart = tagMatch.end;
-        final textEnd = i + 1 < tagMatches.length ? tagMatches[i + 1].start : content.length;
+        final textEnd = i + 1 < tagMatches.length
+            ? tagMatches[i + 1].start
+            : content.length;
         final wordText = content.substring(textStart, textEnd).trim();
 
         if (wordText.isNotEmpty) {

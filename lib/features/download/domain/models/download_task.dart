@@ -4,14 +4,7 @@ import '../../../player/domain/models/song.dart';
 
 const _uuid = Uuid();
 
-enum DownloadStatus {
-  queued,
-  downloading,
-  paused,
-  completed,
-  error,
-  cancelled,
-}
+enum DownloadStatus { queued, downloading, paused, completed, error, cancelled }
 
 class DownloadTask {
   final String id;
@@ -27,6 +20,10 @@ class DownloadTask {
   final int? remainingTime;
   final int retries;
   final String? error;
+
+  /// 音频字节已写完，正在补歌词/封面/写标签。UI 此时显示“处理中”，
+  /// 避免用户误以为进度条卡死。
+  final bool finalizing;
   final int priority;
   final int createdAt;
 
@@ -44,6 +41,7 @@ class DownloadTask {
     this.remainingTime,
     this.retries = 0,
     this.error,
+    this.finalizing = false,
     this.priority = 0,
     required this.createdAt,
   });
@@ -62,6 +60,7 @@ class DownloadTask {
     int? remainingTime,
     int? retries,
     String? error,
+    bool? finalizing,
     int? priority,
     int? createdAt,
   }) {
@@ -79,6 +78,7 @@ class DownloadTask {
       remainingTime: remainingTime ?? this.remainingTime,
       retries: retries ?? this.retries,
       error: error ?? this.error,
+      finalizing: finalizing ?? this.finalizing,
       priority: priority ?? this.priority,
       createdAt: createdAt ?? this.createdAt,
     );
@@ -98,6 +98,7 @@ class DownloadTask {
     'remainingTime': remainingTime,
     'retries': retries,
     'error': error,
+    'finalizing': finalizing,
     'priority': priority,
     'createdAt': createdAt,
   };
@@ -120,6 +121,7 @@ class DownloadTask {
       remainingTime: json['remainingTime'],
       retries: json['retries'] ?? 0,
       error: json['error'],
+      finalizing: json['finalizing'] as bool? ?? false,
       priority: json['priority'] ?? 0,
       createdAt: json['createdAt'] ?? DateTime.now().millisecondsSinceEpoch,
     );

@@ -91,14 +91,16 @@ class _DownloadPageState extends ConsumerState<DownloadPage>
               colors,
               icon: Icons.play_circle,
               label: context.tr('全部开始'),
-              onTap: () => ref.read(downloadRepositoryProvider).resumeAllTasks(),
+              onTap: () =>
+                  ref.read(downloadRepositoryProvider).resumeAllTasks(),
             ),
         ],
       ),
     );
   }
 
-  Widget _buildActionButton(ThemeColors colors, {
+  Widget _buildActionButton(
+    ThemeColors colors, {
     required IconData icon,
     required String label,
     required VoidCallback onTap,
@@ -157,10 +159,14 @@ class _DownloadPageState extends ConsumerState<DownloadPage>
     final tasksAsync = ref.watch(downloadTasksProvider);
     return tasksAsync.when(
       data: (tasks) {
-        final activeTasks = tasks.where((t) =>
-            t.status == DownloadStatus.downloading ||
-            t.status == DownloadStatus.queued ||
-            t.status == DownloadStatus.paused).toList();
+        final activeTasks = tasks
+            .where(
+              (t) =>
+                  t.status == DownloadStatus.downloading ||
+                  t.status == DownloadStatus.queued ||
+                  t.status == DownloadStatus.paused,
+            )
+            .toList();
         // 排序：下载中 > 等待中 > 暂停
         activeTasks.sort((a, b) {
           final aOrder = _statusOrder(a.status);
@@ -170,12 +176,17 @@ class _DownloadPageState extends ConsumerState<DownloadPage>
         });
 
         if (activeTasks.isEmpty) {
-          return _buildEmptyState(colors, Icons.download, context.tr('暂无进行中的下载'));
+          return _buildEmptyState(
+            colors,
+            Icons.download,
+            context.tr('暂无进行中的下载'),
+          );
         }
         return _buildTaskList(colors, activeTasks, showProgress: true);
       },
       loading: () => const Center(child: CircularProgressIndicator()),
-      error: (_, __) => _buildEmptyState(colors, Icons.error, context.tr('加载失败')),
+      error: (_, __) =>
+          _buildEmptyState(colors, Icons.error, context.tr('加载失败')),
     );
   }
 
@@ -185,18 +196,22 @@ class _DownloadPageState extends ConsumerState<DownloadPage>
     final tasksAsync = ref.watch(downloadTasksProvider);
     return tasksAsync.when(
       data: (tasks) {
-        final completedTasks = tasks
-            .where((t) => t.status == DownloadStatus.completed)
-            .toList()
-          ..sort((a, b) => b.createdAt.compareTo(a.createdAt));
+        final completedTasks =
+            tasks.where((t) => t.status == DownloadStatus.completed).toList()
+              ..sort((a, b) => b.createdAt.compareTo(a.createdAt));
 
         if (completedTasks.isEmpty) {
-          return _buildEmptyState(colors, Icons.check_circle, context.tr('暂无已完成的下载'));
+          return _buildEmptyState(
+            colors,
+            Icons.check_circle,
+            context.tr('暂无已完成的下载'),
+          );
         }
         return _buildTaskList(colors, completedTasks);
       },
       loading: () => const Center(child: CircularProgressIndicator()),
-      error: (_, __) => _buildEmptyState(colors, Icons.error, context.tr('加载失败')),
+      error: (_, __) =>
+          _buildEmptyState(colors, Icons.error, context.tr('加载失败')),
     );
   }
 
@@ -206,12 +221,15 @@ class _DownloadPageState extends ConsumerState<DownloadPage>
     final tasksAsync = ref.watch(downloadTasksProvider);
     return tasksAsync.when(
       data: (tasks) {
-        final failedTasks = tasks
-            .where((t) =>
-                t.status == DownloadStatus.error ||
-                t.status == DownloadStatus.cancelled)
-            .toList()
-          ..sort((a, b) => b.createdAt.compareTo(a.createdAt));
+        final failedTasks =
+            tasks
+                .where(
+                  (t) =>
+                      t.status == DownloadStatus.error ||
+                      t.status == DownloadStatus.cancelled,
+                )
+                .toList()
+              ..sort((a, b) => b.createdAt.compareTo(a.createdAt));
 
         if (failedTasks.isEmpty) {
           return _buildEmptyState(colors, Icons.cancel, context.tr('暂无失败的任务'));
@@ -219,7 +237,8 @@ class _DownloadPageState extends ConsumerState<DownloadPage>
         return _buildTaskList(colors, failedTasks, showRetry: true);
       },
       loading: () => const Center(child: CircularProgressIndicator()),
-      error: (_, __) => _buildEmptyState(colors, Icons.error, context.tr('加载失败')),
+      error: (_, __) =>
+          _buildEmptyState(colors, Icons.error, context.tr('加载失败')),
     );
   }
 
@@ -238,7 +257,9 @@ class _DownloadPageState extends ConsumerState<DownloadPage>
     );
   }
 
-  Widget _buildTaskList(ThemeColors colors, List<DownloadTask> tasks, {
+  Widget _buildTaskList(
+    ThemeColors colors,
+    List<DownloadTask> tasks, {
     bool showProgress = false,
     bool showRetry = false,
   }) {
@@ -254,16 +275,24 @@ class _DownloadPageState extends ConsumerState<DownloadPage>
       addRepaintBoundaries: true,
       itemBuilder: (context, index) {
         final task = tasks[index];
-        return _buildTaskItem(colors, task,
-            showProgress: showProgress, showRetry: showRetry);
+        return _buildTaskItem(
+          colors,
+          task,
+          showProgress: showProgress,
+          showRetry: showRetry,
+        );
       },
     );
   }
 
-  Widget _buildTaskItem(ThemeColors colors, DownloadTask task, {
+  Widget _buildTaskItem(
+    ThemeColors colors,
+    DownloadTask task, {
     bool showProgress = false,
     bool showRetry = false,
   }) {
+    final resolvingUrl =
+        task.status == DownloadStatus.downloading && task.url.isEmpty;
     return Padding(
       padding: const EdgeInsets.only(bottom: AppSpacing.sm),
       child: Container(
@@ -311,7 +340,9 @@ class _DownloadPageState extends ConsumerState<DownloadPage>
               ClipRRect(
                 borderRadius: BorderRadius.circular(2),
                 child: LinearProgressIndicator(
-                  value: task.progress,
+                  // 本机插件流有时不返回 Content-Length；此时用不确定进度，
+                  // 避免一直显示 0% 看起来像卡住。
+                  value: task.totalSize > 0 ? task.progress : null,
                   backgroundColor: colors.disabled,
                   valueColor: AlwaysStoppedAnimation<Color>(colors.primary),
                   minHeight: 4,
@@ -322,11 +353,21 @@ class _DownloadPageState extends ConsumerState<DownloadPage>
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
                   Text(
-                    '${(task.progress * 100).toStringAsFixed(0)}%  ${_formatSpeed(task.speed)}',
+                    task.finalizing
+                        ? context.tr('处理中...')
+                        : resolvingUrl
+                        ? context.tr('解析链接中...')
+                        : task.totalSize > 0
+                        ? '${(task.progress * 100).toStringAsFixed(0)}%  ${_formatSpeed(task.speed)}'
+                        : '${_formatSize(task.downloadedSize)}  ${_formatSpeed(task.speed)}',
                     style: TextStyle(fontSize: 11, color: colors.textHint),
                   ),
                   Text(
-                    '${_formatSize(task.downloadedSize)}/${_formatSize(task.totalSize)}  ${_formatRemaining(context, task.remainingTime)}',
+                    task.finalizing
+                        ? context.tr('即将完成')
+                        : resolvingUrl
+                        ? context.tr('插件解析较慢，请稍候')
+                        : '${_formatSize(task.downloadedSize)}/${_formatSize(task.totalSize)}  ${_formatRemaining(context, task.remainingTime)}',
                     style: TextStyle(fontSize: 11, color: colors.textHint),
                   ),
                 ],
@@ -338,7 +379,11 @@ class _DownloadPageState extends ConsumerState<DownloadPage>
     );
   }
 
-  Widget _buildStatusWidget(DownloadTask task, ThemeColors colors, {bool showRetry = false}) {
+  Widget _buildStatusWidget(
+    DownloadTask task,
+    ThemeColors colors, {
+    bool showRetry = false,
+  }) {
     switch (task.status) {
       case DownloadStatus.completed:
         return Icon(Icons.check_circle, size: 20, color: colors.primary);
@@ -347,12 +392,18 @@ class _DownloadPageState extends ConsumerState<DownloadPage>
           mainAxisSize: MainAxisSize.min,
           children: [
             GestureDetector(
-              onTap: () => ref.read(downloadRepositoryProvider).pauseTask(task.id),
-              child: Icon(Icons.pause_circle, size: 22, color: colors.textSecondary),
+              onTap: () =>
+                  ref.read(downloadRepositoryProvider).pauseTask(task.id),
+              child: Icon(
+                Icons.pause_circle,
+                size: 22,
+                color: colors.textSecondary,
+              ),
             ),
             const SizedBox(width: 8),
             GestureDetector(
-              onTap: () => ref.read(downloadRepositoryProvider).cancelTask(task.id),
+              onTap: () =>
+                  ref.read(downloadRepositoryProvider).cancelTask(task.id),
               child: Icon(Icons.close, size: 18, color: colors.textHint),
             ),
           ],
@@ -367,12 +418,14 @@ class _DownloadPageState extends ConsumerState<DownloadPage>
           mainAxisSize: MainAxisSize.min,
           children: [
             GestureDetector(
-              onTap: () => ref.read(downloadRepositoryProvider).resumeTask(task.id),
+              onTap: () =>
+                  ref.read(downloadRepositoryProvider).resumeTask(task.id),
               child: Icon(Icons.play_circle, size: 22, color: colors.primary),
             ),
             const SizedBox(width: 8),
             GestureDetector(
-              onTap: () => ref.read(downloadRepositoryProvider).deleteTask(task.id),
+              onTap: () =>
+                  ref.read(downloadRepositoryProvider).deleteTask(task.id),
               child: Icon(Icons.delete, size: 18, color: colors.textHint),
             ),
           ],
@@ -383,12 +436,14 @@ class _DownloadPageState extends ConsumerState<DownloadPage>
             mainAxisSize: MainAxisSize.min,
             children: [
               GestureDetector(
-                onTap: () => ref.read(downloadRepositoryProvider).retryTask(task.id),
+                onTap: () =>
+                    ref.read(downloadRepositoryProvider).retryTask(task.id),
                 child: Icon(Icons.refresh, size: 20, color: colors.primary),
               ),
               const SizedBox(width: 8),
               GestureDetector(
-                onTap: () => ref.read(downloadRepositoryProvider).deleteTask(task.id),
+                onTap: () =>
+                    ref.read(downloadRepositoryProvider).deleteTask(task.id),
                 child: Icon(Icons.delete, size: 18, color: colors.textHint),
               ),
             ],

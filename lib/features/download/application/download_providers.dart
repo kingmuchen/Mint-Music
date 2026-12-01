@@ -16,7 +16,9 @@ class DownloadNotification {
   DownloadNotification({required this.message, this.backgroundColor});
 }
 
-final downloadNotificationProvider = StateProvider<DownloadNotification?>((ref) => null);
+final downloadNotificationProvider = StateProvider<DownloadNotification?>(
+  (ref) => null,
+);
 
 final downloadRepositoryProvider = Provider<DownloadRepository>((ref) {
   final repo = DownloadRepository();
@@ -41,10 +43,31 @@ final downloadRepositoryProvider = Provider<DownloadRepository>((ref) {
     }
   }, fireImmediately: true);
 
-  // 设置 URL 获取器
+  // 设置 URL 获取器。播放路径已对 v3 插件放宽超时并重试一次，下载必须
+  // 对齐，否则 Apple Music 这类 resolve 很慢的插件会直接失败/长时间无反馈。
   final musicSourceManager = ref.read(musicSourceManagerProvider);
   repo.setUrlFetcher((task) async {
-    return await musicSourceManager.getMusicUrl(task.song, quality: task.quality);
+    const normalTimeout = Duration(seconds: 12);
+    const pluginTimeout = Duration(seconds: 50);
+    final sourceId = task.song.source;
+    final isPluginSource =
+        sourceId != null && musicSourceManager.hasResolvePlugin(sourceId);
+    final timeout = isPluginSource ? pluginTimeout : normalTimeout;
+
+    Future<String?> resolveOnce() async {
+      return await musicSourceManager
+          .getMusicUrl(task.song, quality: task.quality)
+          .timeout(timeout);
+    }
+
+    var url = await resolveOnce();
+    if ((url == null || url.isEmpty) && isPluginSource) {
+      // 冷启动/首次激活时插件引擎可能还没就绪，重试一次即可覆盖绝大多数
+      // 瞬时失败，与播放控制器的行为保持一致。
+      await Future<void>.delayed(const Duration(milliseconds: 400));
+      url = await resolveOnce();
+    }
+    return url;
   });
 
   // 设置标签写入选项获取器（对齐 CeruMusic tagWriteOptions）
@@ -77,7 +100,8 @@ final downloadRepositoryProvider = Provider<DownloadRepository>((ref) {
 
       // 与在线播放保持一致：QQ / 网易在线播放会并行取 AMLL TTML 逐字歌词，
       // 下载也必须补上这一路，否则插件只给普通 LRC 时下载后必然退化。
-      final hasWord = hasWordLyric(result?.crlyric) || hasWordLyric(result?.lrc);
+      final hasWord =
+          hasWordLyric(result?.crlyric) || hasWordLyric(result?.lrc);
       final source = song.source;
       if (!hasWord && (source == 'tx' || source == 'wy')) {
         final cleanId = song.id.replaceAll('wy_', '').replaceAll('tx_', '');
@@ -103,7 +127,9 @@ final downloadRepositoryProvider = Provider<DownloadRepository>((ref) {
   // 设置封面获取器（下载时获取高清封面URL）
   repo.setCoverFetcher((song) async {
     try {
-      return await musicSourceManager.getPic(song);
+      return await musicSourceManager
+          .getPic(song)
+          .timeout(const Duration(seconds: 8));
     } catch (e) {
       return null;
     }
@@ -116,17 +142,17 @@ final downloadRepositoryProvider = Provider<DownloadRepository>((ref) {
 
   // 下载通知回调
   repo.onTaskStarted = (task, {backgroundColor}) {
-    ref.read(downloadNotificationProvider.notifier).state = DownloadNotification(
-      message: tr('开始下载 ${task.song.title}'),
-    );
+    ref.read(downloadNotificationProvider.notifier).state =
+        DownloadNotification(message: tr('开始下载 ${task.song.title}'));
   };
   repo.onTaskCompleted = (task, {backgroundColor}) {
-    ref.read(downloadNotificationProvider.notifier).state = DownloadNotification(
-      message: tr('${task.song.title} 下载完成'),
-    );
+    ref.read(downloadNotificationProvider.notifier).state =
+        DownloadNotification(message: tr('${task.song.title} 下载完成'));
   };
   repo.onTaskError = (task, error, {backgroundColor}) {
-    ref.read(downloadNotificationProvider.notifier).state = DownloadNotification(
+    ref
+        .read(downloadNotificationProvider.notifier)
+        .state = DownloadNotification(
       message: tr('${task.song.title} 下载失败'),
       backgroundColor: backgroundColor ?? Colors.red,
     );
@@ -158,9 +184,11 @@ final filteredDownloadTasksProvider = Provider<List<DownloadTask>>((ref) {
     data: (tasks) {
       if (query.isEmpty) return tasks;
       return tasks
-          .where((t) =>
-              t.song.title.toLowerCase().contains(query.toLowerCase()) ||
-              t.song.artist.toLowerCase().contains(query.toLowerCase()))
+          .where(
+            (t) =>
+                t.song.title.toLowerCase().contains(query.toLowerCase()) ||
+                t.song.artist.toLowerCase().contains(query.toLowerCase()),
+          )
           .toList();
     },
     loading: () => [],
@@ -168,25 +196,36 @@ final filteredDownloadTasksProvider = Provider<List<DownloadTask>>((ref) {
   );
 });
 
-final downloadStatsProvider = Provider<({
-  int total,
-  int downloading,
-  int completed,
-  int failed,
-})>((ref) {
-  final tasksAsync = ref.watch(downloadTasksProvider);
-  return tasksAsync.when(
-    data: (tasks) {
-      final downloading = tasks.where((t) =>
-          t.status == DownloadStatus.downloading ||
-          t.status == DownloadStatus.queued).length;
-      final completed = tasks.where((t) => t.status == DownloadStatus.completed).length;
-      final failed = tasks.where((t) =>
-          t.status == DownloadStatus.error ||
-          t.status == DownloadStatus.cancelled).length;
-      return (total: tasks.length, downloading: downloading, completed: completed, failed: failed);
-    },
-    loading: () => (total: 0, downloading: 0, completed: 0, failed: 0),
-    error: (_, __) => (total: 0, downloading: 0, completed: 0, failed: 0),
-  );
-});
+final downloadStatsProvider =
+    Provider<({int total, int downloading, int completed, int failed})>((ref) {
+      final tasksAsync = ref.watch(downloadTasksProvider);
+      return tasksAsync.when(
+        data: (tasks) {
+          final downloading = tasks
+              .where(
+                (t) =>
+                    t.status == DownloadStatus.downloading ||
+                    t.status == DownloadStatus.queued,
+              )
+              .length;
+          final completed = tasks
+              .where((t) => t.status == DownloadStatus.completed)
+              .length;
+          final failed = tasks
+              .where(
+                (t) =>
+                    t.status == DownloadStatus.error ||
+                    t.status == DownloadStatus.cancelled,
+              )
+              .length;
+          return (
+            total: tasks.length,
+            downloading: downloading,
+            completed: completed,
+            failed: failed,
+          );
+        },
+        loading: () => (total: 0, downloading: 0, completed: 0, failed: 0),
+        error: (_, __) => (total: 0, downloading: 0, completed: 0, failed: 0),
+      );
+    });

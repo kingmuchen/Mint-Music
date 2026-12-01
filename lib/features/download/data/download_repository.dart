@@ -42,10 +42,14 @@ class DownloadRepository {
   static const _tasksKey = 'download_tasks';
   static const _maxRetries = 3;
 
-  final Dio _dio = Dio(BaseOptions(
-    connectTimeout: const Duration(seconds: 30),
-    receiveTimeout: const Duration(minutes: 10),
-  ));
+  final Dio _dio = Dio(
+    BaseOptions(
+      connectTimeout: const Duration(seconds: 30),
+      // 30s 没有任何字节到达就重试（对齐 CeruMusic 缓存下载的超时）。
+      // 10 分钟会让插件本机流偶发停产时表现为「进度条永久卡住」。
+      receiveTimeout: const Duration(seconds: 30),
+    ),
+  );
   final List<DownloadTask> _tasks = [];
   final Map<String, CancelToken> _cancelTokens = {};
   final Map<String, DateTime> _lastProgressTime = {};
@@ -71,23 +75,32 @@ class DownloadRepository {
 
   void Function(DownloadTask task, {Color? backgroundColor})? onTaskStarted;
   void Function(DownloadTask task, {Color? backgroundColor})? onTaskCompleted;
-  void Function(DownloadTask task, String error, {Color? backgroundColor})? onTaskError;
+  void Function(DownloadTask task, String error, {Color? backgroundColor})?
+  onTaskError;
 
   Stream<List<DownloadTask>> get taskStream async* {
     yield List.unmodifiable(_tasks);
     yield* _taskController.stream;
   }
+
   int get maxConcurrent => _maxConcurrent;
   List<DownloadTask> get tasks => List.unmodifiable(_tasks);
 
   void setUrlFetcher(UrlFetcher fetcher) => _urlFetcher = fetcher;
-  void setTagWriteOptionsFetcher(TagWriteOptionsFetcher fetcher) => _tagWriteOptionsFetcher = fetcher;
+  void setTagWriteOptionsFetcher(TagWriteOptionsFetcher fetcher) =>
+      _tagWriteOptionsFetcher = fetcher;
   void setLyricFetcher(LyricFetcher fetcher) => _lyricFetcher = fetcher;
-  void setLyricResultFetcher(LyricResultFetcher fetcher) => _lyricResultFetcher = fetcher;
+  void setLyricResultFetcher(LyricResultFetcher fetcher) =>
+      _lyricResultFetcher = fetcher;
   void setCoverFetcher(CoverFetcher fetcher) => _coverFetcher = fetcher;
-  void setQualityValidator(QualityValidator validator) => _qualityValidator = validator;
+  void setQualityValidator(QualityValidator validator) =>
+      _qualityValidator = validator;
 
-  Future<void> init({String? downloadDir, bool? wifiOnly, int? maxConcurrent}) async {
+  Future<void> init({
+    String? downloadDir,
+    bool? wifiOnly,
+    int? maxConcurrent,
+  }) async {
     if (_initialized) return;
     _initialized = true;
 
@@ -136,7 +149,11 @@ class DownloadRepository {
     _processQueue();
   }
 
-  void updateSettings({String? downloadDir, bool? wifiOnly, int? maxConcurrent}) {
+  void updateSettings({
+    String? downloadDir,
+    bool? wifiOnly,
+    int? maxConcurrent,
+  }) {
     if (downloadDir != null) {
       _downloadDir = downloadDir;
       onDirectoryChanged?.call(_downloadDir);
@@ -181,7 +198,8 @@ class DownloadRepository {
 
     // 验证音质是否受当前音源支持
     final sourceId = song.source ?? 'wy';
-    final supportedQualities = _qualityValidator?.call(sourceId) ??
+    final supportedQualities =
+        _qualityValidator?.call(sourceId) ??
         (sourceId == 'local' ? <String>[] : ['128k', '320k', 'flac']);
     if (sourceId != 'local' && !supportedQualities.contains(quality)) {
       throw Exception('UNSUPPORTED_QUALITY:$quality');
@@ -212,28 +230,14 @@ class DownloadRepository {
       }
     }
 
-    // 照搬 CeruMusic downloadSingleSong：先获取 URL，再创建任务
-    String resolvedUrl = url ?? '';
-    if (resolvedUrl.isEmpty && _urlFetcher != null) {
-      final tempTask = DownloadTask(
-        id: '',
-        song: song,
-        url: '',
-        quality: quality,
-        filePath: filePath,
-        priority: priority,
-        createdAt: DateTime.now().millisecondsSinceEpoch,
-      );
-      final fetchedUrl = await _urlFetcher!(tempTask);
-      if (fetchedUrl != null && fetchedUrl.isNotEmpty) {
-        resolvedUrl = fetchedUrl;
-      }
-    }
-
+    // 对齐 CeruMusic DownloadManager：先入队再解析 URL。
+    // v3 插件（如 Apple Music）的 tracks.resolve 需要拉取并整理音频分片，
+    // 常要 5-6s 甚至更久；同步等待会让用户点完音质后看不到任何反馈。
+    // URL 留空，由 _startTask 在真正轮到该任务时解析。
     final task = DownloadTask(
       id: DownloadTask.generateId(),
       song: song,
-      url: resolvedUrl,
+      url: url ?? '',
       quality: quality,
       filePath: filePath,
       priority: priority,
@@ -285,7 +289,10 @@ class DownloadRepository {
       _activeDownloads--;
     }
 
-    _tasks[index] = task.copyWith(status: DownloadStatus.paused);
+    _tasks[index] = task.copyWith(
+      status: DownloadStatus.paused,
+      finalizing: false,
+    );
     await _saveTasks();
     _emitUpdate();
     _processQueue();
@@ -310,6 +317,7 @@ class DownloadRepository {
       status: DownloadStatus.queued,
       retries: 0,
       error: null,
+      finalizing: false,
     );
     await _saveTasks();
     _emitUpdate();
@@ -332,6 +340,7 @@ class DownloadRepository {
       remainingTime: null,
       retries: 0,
       error: null,
+      finalizing: false,
     );
     await _saveTasks();
     _emitUpdate();
@@ -427,10 +436,9 @@ class DownloadRepository {
 
   /// 恢复所有暂停的任务
   Future<void> resumeAllTasks() async {
-    final pausedTasks = _tasks
-        .where((t) => t.status == DownloadStatus.paused)
-        .toList()
-      ..sort((a, b) => a.createdAt.compareTo(b.createdAt));
+    final pausedTasks =
+        _tasks.where((t) => t.status == DownloadStatus.paused).toList()
+          ..sort((a, b) => a.createdAt.compareTo(b.createdAt));
     for (final task in pausedTasks) {
       await resumeTask(task.id);
     }
@@ -556,6 +564,7 @@ class DownloadRepository {
         status: DownloadStatus.error,
         error: error,
         speed: 0,
+        finalizing: false,
       );
       _saveTasks();
       _emitUpdate();
@@ -582,9 +591,7 @@ class DownloadRepository {
       int startByte = 0;
       if (await tempFile.exists()) {
         startByte = await tempFile.length();
-        _tasks[index] = _tasks[index].copyWith(
-          downloadedSize: startByte,
-        );
+        _tasks[index] = _tasks[index].copyWith(downloadedSize: startByte);
         _emitUpdate();
       }
 
@@ -610,14 +617,18 @@ class DownloadRepository {
 
           double speed = 0;
           int? remainingTime;
-          if (lastTime != null && totalWithOffset > 0) {
+          if (lastTime != null) {
             final elapsed = now.difference(lastTime).inMilliseconds;
             if (elapsed > 0) {
               final bytesDiff = receivedWithOffset - lastBytes;
               speed = bytesDiff * 1000 / elapsed; // bytes/s
-              final remaining = totalWithOffset - receivedWithOffset;
-              if (speed > 0) {
-                remainingTime = (remaining / speed).round();
+              // 本机插件流可能不返回 Content-Length，此时没有百分比，
+              // 但速度/已下载字节仍应持续刷新，避免看起来像完全卡死。
+              if (totalWithOffset > 0) {
+                final remaining = totalWithOffset - receivedWithOffset;
+                if (speed > 0) {
+                  remainingTime = (remaining / speed).round();
+                }
               }
             }
           }
@@ -649,6 +660,19 @@ class DownloadRepository {
           await tempFile.rename(filePath);
         }
 
+        // 音频已写完，后续只是歌词/封面/标签处理。明确告知 UI，否则
+        // CeruMusic 那样「下载完成很快、元数据稍慢」会被误判为进度卡住。
+        final idxAfterDownload = _tasks.indexWhere((t) => t.id == taskId);
+        if (idxAfterDownload != -1) {
+          _tasks[idxAfterDownload] = _tasks[idxAfterDownload].copyWith(
+            progress: 1.0,
+            speed: 0,
+            remainingTime: 0,
+            finalizing: true,
+          );
+          _emitUpdate();
+        }
+
         String finalPath = filePath;
         try {
           final detected = await _detectAudioFormat(filePath);
@@ -658,7 +682,8 @@ class DownloadRepository {
             final baseNoExt = filePath.substring(0, filePath.lastIndexOf('.'));
             var proposed = '$baseNoExt$shouldExt';
             if (await File(proposed).exists()) {
-              proposed = '$baseNoExt.${DateTime.now().millisecondsSinceEpoch}$shouldExt';
+              proposed =
+                  '$baseNoExt.${DateTime.now().millisecondsSinceEpoch}$shouldExt';
             }
             await File(filePath).rename(proposed);
             finalPath = proposed;
@@ -667,14 +692,22 @@ class DownloadRepository {
 
         // 写入标签（对齐 CeruMusic processSongFiles 逻辑）
         try {
-          final tagOpts = _tagWriteOptionsFetcher?.call() ?? const TagWriteOptions();
+          final tagOpts =
+              _tagWriteOptionsFetcher?.call() ?? const TagWriteOptions();
           Song songForTag = task.song;
-          debugPrint('[DownloadRepository] 标签写入选项: basicInfo=${tagOpts.basicInfo}, cover=${tagOpts.cover}, lyrics=${tagOpts.lyrics}, downloadLyrics=${tagOpts.downloadLyrics}, lyricFormat=${tagOpts.lyricFormat}');
-          debugPrint('[DownloadRepository] 歌词获取器: ${_lyricFetcher != null}, song.lrc: ${songForTag.lrc != null ? "has ${songForTag.lrc!.length} chars" : "null"}');
-          if ((tagOpts.lyrics || tagOpts.downloadLyrics) && _lyricResultFetcher != null) {
+          debugPrint(
+            '[DownloadRepository] 标签写入选项: basicInfo=${tagOpts.basicInfo}, cover=${tagOpts.cover}, lyrics=${tagOpts.lyrics}, downloadLyrics=${tagOpts.downloadLyrics}, lyricFormat=${tagOpts.lyricFormat}',
+          );
+          debugPrint(
+            '[DownloadRepository] 歌词获取器: ${_lyricFetcher != null}, song.lrc: ${songForTag.lrc != null ? "has ${songForTag.lrc!.length} chars" : "null"}',
+          );
+          if ((tagOpts.lyrics || tagOpts.downloadLyrics) &&
+              _lyricResultFetcher != null) {
             try {
               final lyricResult = await _lyricResultFetcher!(songForTag);
-              debugPrint('[DownloadRepository] 歌词获取结果: lrc=${lyricResult?.lrc != null ? "has ${lyricResult!.lrc!.length} chars" : "null"}, crlyric=${lyricResult?.crlyric != null ? "has ${lyricResult!.crlyric!.length} chars" : "null"}');
+              debugPrint(
+                '[DownloadRepository] 歌词获取结果: lrc=${lyricResult?.lrc != null ? "has ${lyricResult!.lrc!.length} chars" : "null"}, crlyric=${lyricResult?.crlyric != null ? "has ${lyricResult!.crlyric!.length} chars" : "null"}',
+              );
               if (lyricResult != null) {
                 // 对齐 CeruMusic：搜索结果自带的逐字歌词优先保留，
                 // 不能被一次「只拿到普通 LRC」的补取请求覆盖掉。
@@ -702,8 +735,8 @@ class DownloadRepository {
                 preferredLyric ??= tagOpts.lyricFormat == 'word-by-word'
                     ? firstNonEmpty(candidates)
                     : (lyricResult.lrc?.isNotEmpty == true
-                        ? lyricResult.lrc
-                        : songForTag.lrc);
+                          ? lyricResult.lrc
+                          : songForTag.lrc);
                 if (preferredLyric != null && preferredLyric.isNotEmpty) {
                   songForTag = songForTag.copyWith(lrc: preferredLyric);
                 }
@@ -711,10 +744,13 @@ class DownloadRepository {
             } catch (e) {
               debugPrint('[DownloadRepository] 获取歌词失败: $e');
             }
-          } else if ((tagOpts.lyrics || tagOpts.downloadLyrics) && _lyricFetcher != null) {
+          } else if ((tagOpts.lyrics || tagOpts.downloadLyrics) &&
+              _lyricFetcher != null) {
             try {
               final lrc = await _lyricFetcher!(songForTag);
-              debugPrint('[DownloadRepository] 歌词获取结果: ${lrc != null ? "has ${lrc.length} chars" : "null"}');
+              debugPrint(
+                '[DownloadRepository] 歌词获取结果: ${lrc != null ? "has ${lrc.length} chars" : "null"}',
+              );
               if (lrc != null && lrc.isNotEmpty) {
                 songForTag = songForTag.copyWith(lrc: lrc);
               }
@@ -725,7 +761,9 @@ class DownloadRepository {
           if (tagOpts.cover && _coverFetcher != null) {
             try {
               final highResCover = await _coverFetcher!(songForTag);
-              debugPrint('[DownloadRepository] 高清封面获取结果: ${highResCover != null ? highResCover.substring(0, highResCover.length.clamp(0, 80)) : "null"}');
+              debugPrint(
+                '[DownloadRepository] 高清封面获取结果: ${highResCover != null ? highResCover.substring(0, highResCover.length.clamp(0, 80)) : "null"}',
+              );
               if (highResCover != null && highResCover.isNotEmpty) {
                 songForTag = songForTag.copyWith(coverUrl: highResCover);
               }
@@ -753,6 +791,7 @@ class DownloadRepository {
             status: DownloadStatus.completed,
             speed: 0,
             remainingTime: 0,
+            finalizing: false,
             filePath: finalPath,
           );
           await _saveTasks();
@@ -769,7 +808,11 @@ class DownloadRepository {
         if (await tempFile.exists()) {
           await tempFile.delete();
         }
-        _handleError(taskId, '下载失败: HTTP ${response.statusCode}', tempFilePath: filePath);
+        _handleError(
+          taskId,
+          '下载失败: HTTP ${response.statusCode}',
+          tempFilePath: filePath,
+        );
       }
     } on DioException catch (e) {
       if (e.type == DioExceptionType.cancel) return;
@@ -780,7 +823,10 @@ class DownloadRepository {
         if (task.retries < _maxRetries) {
           _tasks[idx] = task.copyWith(
             status: DownloadStatus.queued,
+            // v3 插件返回的是带 TTL 的本机 URL；重试必须重新 resolve。
+            url: '',
             retries: task.retries + 1,
+            finalizing: false,
           );
           await _saveTasks();
           _emitUpdate();
@@ -802,7 +848,10 @@ class DownloadRepository {
         if (task.retries < _maxRetries) {
           _tasks[idx] = task.copyWith(
             status: DownloadStatus.queued,
+            // v3 插件返回的是带 TTL 的本机 URL；重试必须重新 resolve。
+            url: '',
             retries: task.retries + 1,
+            finalizing: false,
           );
           await _saveTasks();
           _emitUpdate();
@@ -832,6 +881,7 @@ class DownloadRepository {
         status: DownloadStatus.error,
         error: error,
         speed: 0,
+        finalizing: false,
       );
       _saveTasks();
       _emitUpdate();
@@ -856,15 +906,16 @@ class DownloadRepository {
   }
 
   bool isSongDownloaded(String songId) {
-    return _tasks.any((t) =>
-        t.song.id == songId && t.status == DownloadStatus.completed);
+    return _tasks.any(
+      (t) => t.song.id == songId && t.status == DownloadStatus.completed,
+    );
   }
 
   String? getDownloadedPath(String songId) {
     final task = _tasks.cast<DownloadTask?>().firstWhere(
-          (t) => t!.song.id == songId && t.status == DownloadStatus.completed,
-          orElse: () => null,
-        );
+      (t) => t!.song.id == songId && t.status == DownloadStatus.completed,
+      orElse: () => null,
+    );
     if (task != null) {
       final file = File(task.filePath);
       if (file.existsSync()) return task.filePath;
@@ -910,10 +961,24 @@ class DownloadRepository {
 
       if (s3 == 'ID3') return 'mp3';
       if (s4 == 'fLaC') return 'flac';
-      if (header[0] == 0x4f && header[1] == 0x67 && header[2] == 0x67 && header[3] == 0x53) return 'ogg';
-      if (header[0] == 0x30 && header[1] == 0x26 && header[2] == 0xb2 && header[3] == 0x75) return 'wma';
-      if (header[0] == 0x52 && header[1] == 0x49 && header[2] == 0x46 && header[3] == 0x46 &&
-          header[8] == 0x57 && header[9] == 0x41 && header[10] == 0x56 && header[11] == 0x45) {
+      if (header[0] == 0x4f &&
+          header[1] == 0x67 &&
+          header[2] == 0x67 &&
+          header[3] == 0x53)
+        return 'ogg';
+      if (header[0] == 0x30 &&
+          header[1] == 0x26 &&
+          header[2] == 0xb2 &&
+          header[3] == 0x75)
+        return 'wma';
+      if (header[0] == 0x52 &&
+          header[1] == 0x49 &&
+          header[2] == 0x46 &&
+          header[3] == 0x46 &&
+          header[8] == 0x57 &&
+          header[9] == 0x41 &&
+          header[10] == 0x56 &&
+          header[11] == 0x45) {
         return 'wav';
       }
       if (sFtyp == 'ftyp') return 'm4a';
@@ -927,13 +992,20 @@ class DownloadRepository {
 
   String _extForFormat(String format) {
     switch (format) {
-      case 'mp3': return '.mp3';
-      case 'flac': return '.flac';
-      case 'm4a': return '.m4a';
-      case 'wav': return '.wav';
-      case 'ogg': return '.ogg';
-      case 'wma': return '.wma';
-      default: return '';
+      case 'mp3':
+        return '.mp3';
+      case 'flac':
+        return '.flac';
+      case 'm4a':
+        return '.m4a';
+      case 'wav':
+        return '.wav';
+      case 'ogg':
+        return '.ogg';
+      case 'wma':
+        return '.wma';
+      default:
+        return '';
     }
   }
 

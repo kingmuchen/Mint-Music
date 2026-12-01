@@ -440,8 +440,9 @@ void _showBottomPicker(
   String title,
   List<String> options,
   String current,
-  ValueChanged<String> onSelected,
-) {
+  ValueChanged<String> onSelected, {
+  String? emptyMessage,
+}) {
   showModalBottomSheet(
     context: context,
     sheetAnimationStyle: _settingsSheetAnimationStyle,
@@ -452,6 +453,7 @@ void _showBottomPicker(
     ),
     builder: (context) {
       final maxHeight = MediaQuery.of(context).size.height * 0.6;
+      final emptyText = context.tr(emptyMessage ?? '暂无可选项');
       return SafeArea(
         child: ConstrainedBox(
           constraints: BoxConstraints(maxHeight: maxHeight),
@@ -478,29 +480,44 @@ void _showBottomPicker(
                   ),
                 ),
                 const SizedBox(height: AppSpacing.sm),
-                ...options.map(
-                  (o) => ListTile(
-                    title: Text(
-                      context.tr(o),
-                      style: TextStyle(
-                        fontSize: 15,
-                        color: o == current
-                            ? colors.primary
-                            : colors.textPrimary,
-                        fontWeight: o == current
-                            ? FontWeight.w500
-                            : FontWeight.normal,
-                      ),
+                if (options.isEmpty)
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(
+                      AppSpacing.lg,
+                      AppSpacing.sm,
+                      AppSpacing.lg,
+                      AppSpacing.lg,
                     ),
-                    trailing: o == current
-                        ? Icon(Icons.check, size: 20, color: colors.primary)
-                        : null,
-                    onTap: () {
-                      onSelected(o);
-                      Navigator.pop(context);
-                    },
+                    child: Text(
+                      emptyText,
+                      style: TextStyle(fontSize: 14, color: colors.textHint),
+                      textAlign: TextAlign.center,
+                    ),
+                  )
+                else
+                  ...options.map(
+                    (o) => ListTile(
+                      title: Text(
+                        context.tr(o),
+                        style: TextStyle(
+                          fontSize: 15,
+                          color: o == current
+                              ? colors.primary
+                              : colors.textPrimary,
+                          fontWeight: o == current
+                              ? FontWeight.w500
+                              : FontWeight.normal,
+                        ),
+                      ),
+                      trailing: o == current
+                          ? Icon(Icons.check, size: 20, color: colors.primary)
+                          : null,
+                      onTap: () {
+                        onSelected(o);
+                        Navigator.pop(context);
+                      },
+                    ),
                   ),
-                ),
                 const SizedBox(height: AppSpacing.lg),
               ],
             ),
@@ -2467,17 +2484,22 @@ class _MusicSourceContent extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final colors = ref.watch(themeColorsProvider);
-    final musicSource = ref.watch(musicSourceProvider);
+    final storedMusicSource = ref.watch(musicSourceProvider);
     final sourceQuality = ref.watch(sourceQualityProvider);
     final globalQuality = ref.watch(globalQualityProvider);
     // 与全屏播放页保持一致：音质列表只取插件声明，插件未声明时不显示音质选项
     final musicSourceManager = ref.watch(musicSourceManagerProvider);
     final pluginSources = ref.watch(pluginSupportedSourcesProvider);
-    ref.watch(pluginInitializedProvider);
-    ref.watch(v2PluginInitializedProvider);
+    final pluginInit = ref.watch(pluginInitializedProvider);
+    final v2PluginInit = ref.watch(v2PluginInitializedProvider);
     ref.watch(v2RoutingRevisionProvider);
-    final v2 = ref.read(pluginServiceProvider).v2;
+    // 插件尚未初始化完成时列表可能暂时为空，此时不能把已保存的选择误判为失效。
+    final pluginsReady = pluginInit.hasValue && v2PluginInit.hasValue;
+    final pluginService = ref.read(pluginServiceProvider);
+    final v2 = pluginService.v2;
+    final v3Service = pluginService.v3;
     String sourceIdForName(String name) {
+      if (name.isEmpty) return '';
       for (final source in pluginSources) {
         final displayName = kSourceIdToName[source.id] ?? source.name;
         if (displayName == name || source.name == name) return source.id;
@@ -2485,11 +2507,42 @@ class _MusicSourceContent extends ConsumerWidget {
       return kSourceNameToId[name] ?? name;
     }
 
+    // v2 的静态 manifest 会保留已停用插件的平台声明，所以这里按“还有没有
+    // 运行中的实现”判断，避免插件关闭后仍保留失效的默认音源。
+    bool hasActiveImplementation(String sourceId) {
+      if (sourceId.isEmpty) return false;
+      if (v2.providerImplementations(sourceId).isNotEmpty) return true;
+      if (v3Service.hostsFor(sourceId).isNotEmpty) return true;
+      for (final plugin in pluginService.enabledPlugins) {
+        for (final source in plugin.sources) {
+          if (sourceIdForName(source.name) == sourceId) return true;
+        }
+      }
+      return false;
+    }
+
     // 音源列表完全由已安装/启用的插件提供；无插件时为空（对齐 CeruMusic）。
     final allSources = <String>[];
     for (final source in pluginSources) {
       final name = kSourceIdToName[source.id] ?? source.name;
       if (name.isNotEmpty && !allSources.contains(name)) allSources.add(name);
+    }
+    // 插件关闭/卸载后，保存的音源不再可用时清空选择（对齐 CeruMusic 的
+    // selectSources 对账：没有可回退的本地音源时置空）。
+    final musicSource = pluginsReady &&
+            storedMusicSource.isNotEmpty &&
+            (!allSources.contains(storedMusicSource) ||
+                !hasActiveImplementation(sourceIdForName(storedMusicSource)))
+        ? ''
+        : storedMusicSource;
+    if (musicSource != storedMusicSource) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!context.mounted) return;
+        final container = ProviderScope.containerOf(context);
+        if (container.read(musicSourceProvider) != storedMusicSource) return;
+        container.read(musicSourceProvider.notifier).state = musicSource;
+        unawaited(_doPersist(container, (s) => s.setMusicSource(musicSource)));
+      });
     }
     final currentSourceId = sourceIdForName(musicSource);
     final supportedQualities = musicSourceManager.getSupportedQualitiesForSourceId(
@@ -2504,9 +2557,12 @@ class _MusicSourceContent extends ConsumerWidget {
     final qualityDisplayNames = supportedQualities
         .map((q) => getQualityDisplayName(q))
         .toList();
-    final currentQualityDisplay = getQualityDisplayName(currentQuality);
+    // 没有可配置音质时不再伪装成 320k，和 CeruMusic 的空音质面板保持一致。
+    final currentQualityDisplay = supportedQualities.isEmpty
+        ? '—'
+        : getQualityDisplayName(currentQuality);
     final globalQualityDisplay = getQualityDisplayName(globalQuality);
-    final v3Service = ref.read(pluginServiceProvider).v3;
+    final musicSourceLabel = musicSource.isEmpty ? context.tr('未选择') : musicSource;
     final v2Implementations = v2.providerImplementations(currentSourceId);
     final v3Implementations = v3Service.hostsFor(currentSourceId);
     // 「平台实现」需要同时列出 v2 与 v3 插件，同一插件只出现一次。
@@ -2537,7 +2593,7 @@ class _MusicSourceContent extends ConsumerWidget {
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   Text(
-                    musicSource,
+                    musicSourceLabel,
                     style: TextStyle(fontSize: 13, color: colors.textHint),
                   ),
                   const SizedBox(width: 4),
@@ -2556,6 +2612,7 @@ class _MusicSourceContent extends ConsumerWidget {
                   container.read(musicSourceProvider.notifier).state = v;
                   unawaited(_doPersist(container, (s) => s.setMusicSource(v)));
                 },
+                emptyMessage: '暂无可用音源',
               ),
             ),
             if (implementationNames.length > 1) ...[
@@ -2623,7 +2680,9 @@ class _MusicSourceContent extends ConsumerWidget {
             _SettingRow(
               icon: Icons.high_quality,
               title: '音质选择',
-              subtitle: '$musicSource: $currentQualityDisplay',
+              subtitle: musicSource.isEmpty
+                  ? context.tr('未选择默认音源')
+                  : '$musicSourceLabel: $currentQualityDisplay',
               trailing: Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
@@ -2639,7 +2698,7 @@ class _MusicSourceContent extends ConsumerWidget {
               onTap: () => _showBottomPicker(
                 context,
                 colors,
-                '$musicSource 音质',
+                '$musicSourceLabel 音质',
                 qualityDisplayNames,
                 currentQualityDisplay,
                 (v) {
@@ -2655,6 +2714,7 @@ class _MusicSourceContent extends ConsumerWidget {
                     _doPersist(container, (s) => s.setSourceQuality(updated)),
                   );
                 },
+                emptyMessage: '所选音源没有提供可配置的音质。',
               ),
             ),
           ],
@@ -2713,6 +2773,7 @@ class _MusicSourceContent extends ConsumerWidget {
                       ),
                     );
                   },
+                  emptyMessage: '暂无可配置的音质',
                 );
               },
             ),
@@ -2772,9 +2833,9 @@ class _MusicSourceContent extends ConsumerWidget {
             _SettingRow(
               icon: Icons.music_note,
               title: '音乐源',
-              subtitle: musicSource,
+              subtitle: musicSourceLabel,
               trailing: Text(
-                musicSource,
+                musicSourceLabel,
                 style: TextStyle(
                   fontSize: 13,
                   fontWeight: FontWeight.w600,
