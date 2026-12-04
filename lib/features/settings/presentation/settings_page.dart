@@ -6,10 +6,12 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:path_provider/path_provider.dart';
+import 'package:share_plus/share_plus.dart';
 import 'package:url_launcher/url_launcher.dart';
 import '../../../core/constants/app_constants.dart';
 import '../../../core/l10n/app_locale.dart';
 import '../../../core/l10n/l10n.dart';
+import '../../../core/platform/directory_opener.dart';
 import '../../../core/theme/app_spacing.dart';
 import '../../../core/theme/theme_provider.dart';
 import '../../../core/utils/responsive_layout.dart';
@@ -24,6 +26,9 @@ import '../../player/application/desktop_lyric_controller.dart';
 import '../../player/application/desktop_lyric_sync.dart';
 import '../../player/domain/models/desktop_lyric_settings.dart';
 import '../../player/presentation/widgets/amll_lyric_player.dart';
+import '../../library/application/backup_providers.dart';
+import '../../library/application/playlist_providers.dart';
+import '../../library/application/recently_played_providers.dart';
 
 const _settingsSheetAnimationStyle = AnimationStyle(
   duration: Duration(milliseconds: 220),
@@ -2898,11 +2903,324 @@ class _StorageContent extends ConsumerWidget {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
+        _buildBackupGroup(context, ref, colors),
         _buildDirectoryGroup(context, ref, colors),
         _buildCacheGroup(context, ref, colors),
         _buildFilenameGroup(context, ref, colors),
         _buildTagWriteGroup(context, ref, colors),
       ],
+    );
+  }
+
+  Widget _buildBackupGroup(
+    BuildContext context,
+    WidgetRef ref,
+    ThemeColors colors,
+  ) {
+    final backupDir = ref.watch(backupDirProvider);
+    return _SettingGroup(
+      title: '备份与恢复',
+      subtitle: '备份我的歌单（含我的收藏）与播放历史',
+      colors: colors,
+      children: [
+        Text(
+          context.tr('备份文件包含所有本地歌单（含我的收藏）和播放历史；插件账号歌单需在插件中重新登录同步。'),
+          style: TextStyle(fontSize: 12, color: colors.textHint),
+        ),
+        const SizedBox(height: AppSpacing.md),
+        Text(
+          context.tr('备份目录'),
+          style: TextStyle(
+            fontSize: 14,
+            fontWeight: FontWeight.w600,
+            color: colors.textPrimary,
+          ),
+        ),
+        const SizedBox(height: 4),
+        Text(
+          context.tr('备份文件将保存到此目录，可自行更改'),
+          style: TextStyle(fontSize: 12, color: colors.textHint),
+        ),
+        const SizedBox(height: 8),
+        Container(
+          width: double.infinity,
+          padding: const EdgeInsets.all(12),
+          decoration: BoxDecoration(
+            color: colors.background,
+            borderRadius: BorderRadius.circular(8),
+            border: Border.all(color: colors.divider.withValues(alpha: 0.3)),
+          ),
+          child: Text(
+            backupDir.isEmpty ? context.tr('未设置') : backupDir,
+            style: TextStyle(fontSize: 13, color: colors.textPrimary),
+            overflow: TextOverflow.ellipsis,
+          ),
+        ),
+        const SizedBox(height: 8),
+        Row(
+          children: [
+            Expanded(
+              child: OutlinedButton(
+                onPressed: () async {
+                  try {
+                    final result = await FilePicker.platform.getDirectoryPath();
+                    if (result != null && context.mounted) {
+                      final container = ProviderScope.containerOf(context);
+                      container.read(backupDirProvider.notifier).state = result;
+                      unawaited(
+                        _doPersist(container, (s) => s.setBackupDir(result)),
+                      );
+                    }
+                  } catch (_) {}
+                },
+                style: OutlinedButton.styleFrom(
+                  foregroundColor: colors.primary,
+                  side: BorderSide(color: colors.primary),
+                ),
+                child: Text(context.tr('选择目录')),
+              ),
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: OutlinedButton(
+                onPressed: () => unawaited(_openDirectory(context, backupDir)),
+                style: OutlinedButton.styleFrom(
+                  foregroundColor: colors.textSecondary,
+                  side: BorderSide(color: colors.divider),
+                ),
+                child: Text(context.tr('打开目录')),
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: AppSpacing.md),
+        Row(
+          children: [
+            Expanded(
+              child: OutlinedButton.icon(
+                onPressed: () => _backupData(context, ref, colors),
+                icon: const Icon(Icons.backup, size: 18),
+                label: Text(context.tr('备份')),
+                style: OutlinedButton.styleFrom(
+                  foregroundColor: colors.primary,
+                  side: BorderSide(color: colors.primary),
+                ),
+              ),
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: OutlinedButton.icon(
+                onPressed: () => _restoreData(context, ref, colors),
+                icon: const Icon(Icons.restore, size: 18),
+                label: Text(context.tr('恢复')),
+                style: OutlinedButton.styleFrom(
+                  foregroundColor: colors.textSecondary,
+                  side: BorderSide(color: colors.divider),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ],
+    );
+  }
+
+  Future<void> _backupData(
+    BuildContext context,
+    WidgetRef ref,
+    ThemeColors colors,
+  ) async {
+    try {
+      final file = await ref.read(backupServiceProvider).exportToFile(
+        directory: ref.read(backupDirProvider),
+      );
+      if (!context.mounted) return;
+      final shareText = context.tr('薄荷音乐备份文件');
+      await _showBackupSuccessDialog(context, colors, file, shareText);
+    } catch (e) {
+      if (!context.mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(context.tr('备份失败：$e')),
+          backgroundColor: Colors.red,
+        ),
+      );
+    }
+  }
+
+  Future<void> _showBackupSuccessDialog(
+    BuildContext context,
+    ThemeColors colors,
+    File file,
+    String shareText,
+  ) async {
+    await showDialog<void>(
+      context: context,
+      // 点击弹窗外空白区域或按返回键均可关闭，分享只是可选操作。
+      barrierDismissible: true,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: colors.surface,
+        title: Row(
+          children: [
+            const Icon(Icons.check_circle, color: Colors.green, size: 22),
+            const SizedBox(width: 8),
+            Text(
+              ctx.tr('备份成功'),
+              style: TextStyle(color: colors.textPrimary),
+            ),
+          ],
+        ),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              ctx.tr('备份文件已保存到：'),
+              style: TextStyle(fontSize: 13, color: colors.textSecondary),
+            ),
+            const SizedBox(height: 6),
+            Text(
+              file.path,
+              style: TextStyle(fontSize: 12, color: colors.primary),
+            ),
+            const SizedBox(height: 10),
+            Text(
+              ctx.tr('点击空白处或按返回键可关闭提示；如需另存，可点击分享。'),
+              style: TextStyle(fontSize: 12, color: colors.textHint),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: Text(
+              ctx.tr('关闭'),
+              style: TextStyle(color: colors.textSecondary),
+            ),
+          ),
+          TextButton(
+            onPressed: () {
+              Navigator.pop(ctx);
+              unawaited(
+                Share.shareXFiles([XFile(file.path)], text: shareText),
+              );
+            },
+            child: Text(ctx.tr('分享')),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _restoreData(
+    BuildContext context,
+    WidgetRef ref,
+    ThemeColors colors,
+  ) async {
+    try {
+      final result = await FilePicker.platform.pickFiles(
+        type: FileType.custom,
+        allowedExtensions: ['json'],
+      );
+      if (result == null || result.files.isEmpty) return;
+      final path = result.files.single.path;
+      if (path == null) return;
+
+      final backup = await ref.read(backupServiceProvider).readFile(path);
+      if (!context.mounted) return;
+
+      final overwrite = await _showRestoreModeDialog(
+        context,
+        colors,
+        backup.playlists.length,
+        backup.history.length,
+      );
+      if (overwrite == null || !context.mounted) return;
+
+      final summary = await ref
+          .read(backupServiceProvider)
+          .restore(backup, overwrite: overwrite);
+
+      if (!context.mounted) return;
+      final container = ProviderScope.containerOf(context);
+      container.invalidate(playlistsProvider);
+      container.invalidate(recentlyPlayedProvider);
+
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            context.tr(
+              '恢复完成（${overwrite ? '覆盖' : '合并'}）：${summary.playlistCount} 个歌单，'
+              '${summary.historyCount} 条播放历史',
+            ),
+          ),
+          backgroundColor: colors.primary,
+        ),
+      );
+    } catch (e) {
+      if (!context.mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(context.tr('恢复失败：$e')),
+          backgroundColor: Colors.red,
+        ),
+      );
+    }
+  }
+
+  Future<bool?> _showRestoreModeDialog(
+    BuildContext context,
+    ThemeColors colors,
+    int playlistCount,
+    int historyCount,
+  ) {
+    return showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: colors.surface,
+        title: Text(
+          ctx.tr('选择恢复方式'),
+          style: TextStyle(color: colors.textPrimary),
+        ),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              ctx.tr('备份包含 $playlistCount 个歌单、$historyCount 条播放历史。'),
+              style: TextStyle(fontSize: 13, color: colors.textSecondary),
+            ),
+            const SizedBox(height: 12),
+            Text(
+              ctx.tr('合并（推荐）：保留现有数据，补充备份中缺少的歌单、歌曲和历史记录。'),
+              style: TextStyle(fontSize: 13, color: colors.textSecondary),
+            ),
+            const SizedBox(height: 8),
+            Text(
+              ctx.tr('覆盖：用备份内容替换当前所有歌单和播放历史，当前数据将丢失。'),
+              style: TextStyle(fontSize: 13, color: colors.textSecondary),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: Text(ctx.tr('取消'), style: TextStyle(color: colors.textHint)),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: Text(ctx.tr('覆盖'), style: const TextStyle(color: Colors.red)),
+          ),
+          ElevatedButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            style: ElevatedButton.styleFrom(
+              backgroundColor: colors.primary,
+              foregroundColor: colors.textOnPrimary,
+            ),
+            child: Text(ctx.tr('合并（推荐）')),
+          ),
+        ],
+      ),
     );
   }
 
@@ -3007,7 +3325,7 @@ class _StorageContent extends ConsumerWidget {
             const SizedBox(width: 8),
             Expanded(
               child: OutlinedButton(
-                onPressed: () => _openDirectory(cacheDir),
+                onPressed: () => unawaited(_openDirectory(context, cacheDir)),
                 style: OutlinedButton.styleFrom(
                   foregroundColor: colors.textSecondary,
                   side: BorderSide(color: colors.divider),
@@ -3105,7 +3423,7 @@ class _StorageContent extends ConsumerWidget {
             const SizedBox(width: 8),
             Expanded(
               child: OutlinedButton(
-                onPressed: () => _openDirectory(downloadDir),
+                onPressed: () => unawaited(_openDirectory(context, downloadDir)),
                 style: OutlinedButton.styleFrom(
                   foregroundColor: colors.textSecondary,
                   side: BorderSide(color: colors.divider),
@@ -3151,11 +3469,19 @@ class _StorageContent extends ConsumerWidget {
     );
   }
 
-  void _openDirectory(String path) {
+  Future<void> _openDirectory(BuildContext context, String path) async {
     if (path.isEmpty) return;
-    try {
-      Process.run('explorer', [path]);
-    } catch (_) {}
+    final opened = await DirectoryOpener.open(path);
+    if (opened || !context.mounted) return;
+    // 原生/系统无法唤起时至少给出明确反馈，并把路径复制出去。
+    await Clipboard.setData(ClipboardData(text: path));
+    if (!context.mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(context.tr('无法打开目录，路径已复制：$path')),
+        backgroundColor: Colors.orange,
+      ),
+    );
   }
 
   void _resetDirectories(BuildContext context) {

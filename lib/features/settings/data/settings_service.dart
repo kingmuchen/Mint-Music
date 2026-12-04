@@ -300,6 +300,16 @@ class SettingsService {
 
   Future<void> setCacheDir(String v) => _prefs.setString('cache_dir', v);
 
+  // -- backup directory --
+  Future<String> getBackupDir() async {
+    final persisted = _prefs.getString('backup_dir');
+    if (persisted != null && persisted.isNotEmpty) return persisted;
+    final docs = await getApplicationDocumentsDirectory();
+    return docs.path;
+  }
+
+  Future<void> setBackupDir(String v) => _prefs.setString('backup_dir', v);
+
   // -- directory size calculation --
   Future<String> getDirectorySize(String path) async {
     try {

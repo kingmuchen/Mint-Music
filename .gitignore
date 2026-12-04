@@ -51,3 +51,6 @@ node_modules/
 tools/
 fix_encoding.js
 tx_qrc_hex*.txt
+
+# flutter_js 的 QuickJS 动态库（回归测试会临时拷贝到包根目录）
+/quickjs_c_bridge.dll

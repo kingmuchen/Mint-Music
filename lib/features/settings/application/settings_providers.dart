@@ -168,6 +168,9 @@ final autoUpdateProvider = StateProvider<bool>((ref) => true);
 final closeToTrayProvider = StateProvider<bool>((ref) => true);
 final cacheDirProvider = StateProvider<String>((ref) => '');
 
+/// 备份文件保存目录；空字符串表示回退到应用文档目录。
+final backupDirProvider = StateProvider<String>((ref) => '');
+
 // -- app language (界面语言) --
 // 参考 Mio-Music 的 AppLocale 设置:默认简体中文,可切换繁体中文。
 final appLocaleProvider = StateProvider<AppLocale>((ref) => AppLocale.zhCn);
@@ -208,7 +211,7 @@ final fullScreenBackgroundModeProvider =
 
 // -- app version (loaded once) --
 final appVersionProvider = FutureProvider<String>((ref) async {
-  return '1.2.1';
+  return '1.2.2';
 });
 
 class EqPreset {
@@ -336,6 +339,7 @@ final settingsInitProvider = FutureProvider<void>((ref) async {
   ref.read(autoUpdateProvider.notifier).state = svc.getAutoUpdate();
   ref.read(closeToTrayProvider.notifier).state = svc.getCloseToTray();
   ref.read(cacheDirProvider.notifier).state = await svc.getCacheDir();
+  ref.read(backupDirProvider.notifier).state = await svc.getBackupDir();
   final bgMode = svc.getFullScreenBgMode();
   ref
       .read(fullScreenBackgroundModeProvider.notifier)

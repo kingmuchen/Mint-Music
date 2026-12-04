@@ -10,7 +10,11 @@ import android.media.audiofx.Virtualizer
 import android.media.audiofx.Visualizer
 import android.net.Uri
 import android.os.Build
+import android.os.Environment
+import android.os.storage.StorageManager
+import android.provider.DocumentsContract
 import android.provider.Settings
+import androidx.core.content.FileProvider
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 import io.flutter.plugin.common.EventChannel
@@ -25,6 +29,8 @@ import java.io.File
 private const val kEffectChannelCount = 2
 
 private const val AUDIO_EFFECTS_TAG = "MintAudioEffects"
+
+private const val DIRECTORY_CHANNEL = "com.mintmusic/directory"
 
 class MainActivity : AudioServiceActivity() {
     private val MEDIA_CHANNEL = "com.mintmusic/media"
@@ -62,6 +68,16 @@ class MainActivity : AudioServiceActivity() {
                 }
             }
 
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, DIRECTORY_CHANNEL)
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "open" -> result.success(
+                        openDirectory(call.argument<String>("path") ?: "")
+                    )
+                    else -> result.notImplemented()
+                }
+            }
+
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, TAG_WRITER_CHANNEL)
             .setMethodCallHandler(TagWriterHandler(this))
 
@@ -77,6 +93,119 @@ class MainActivity : AudioServiceActivity() {
         val desktopLyricHandler = DesktopLyricOverlayHandler(this)
         desktopLyricHandler.attachChannel(desktopLyricChannel)
         desktopLyricChannel.setMethodCallHandler(desktopLyricHandler)
+    }
+
+    /**
+     * 在系统文件管理器中打开目录。
+     *
+     * 优先用系统 DocumentsProvider（externalstorage）的 document URI —— 这是
+     * DocumentsUI / 各家文件管理器能准确跳转到该子目录的 URI。之前用本应用
+     * FileProvider 的 content URI 时，部分文件管理器只认到 provider 根部，
+     * 表现为「点开目录却跳到根目录」。
+     */
+    private fun openDirectory(path: String): Boolean {
+        if (path.isEmpty()) return false
+        return try {
+            val documentUri = if (path.startsWith("content://") || path.startsWith("file://")) {
+                Uri.parse(path)
+            } else {
+                buildExternalStorageDocumentUri(File(path))
+                    ?: FileProvider.getUriForFile(
+                        this,
+                        "${packageName}.fileprovider",
+                        File(path),
+                    )
+            }
+
+            // 1) 优先直接跳进文件管理器。部分厂商机型的文件管理器不响应
+            //    ACTION_VIEW 目录 URI，此时会走到下面的目录选择器兜底。
+            val types = listOf(
+                DocumentsContract.Document.MIME_TYPE_DIR,
+                "resource/folder",
+                "*/*",
+            )
+            for (type in types) {
+                val intent = Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(documentUri, type)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                try {
+                    startActivity(intent)
+                    return true
+                } catch (_: Exception) {
+                    // 该 MIME 没有匹配的活动，继续尝试下一个。
+                }
+            }
+
+            // 2) 兜底：用与「添加插件」选目录相同的系统 ACTION_OPEN_DOCUMENT_TREE，
+            //    并通过 EXTRA_INITIAL_URI 定位到目录框中的那一级目录。
+            val initialUri = if (path.startsWith("content://")) {
+                Uri.parse(path)
+            } else {
+                buildTreeDocumentUri(documentUri)
+            }
+            val pickerIntent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
+                if (initialUri != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    putExtra(DocumentsContract.EXTRA_INITIAL_URI, initialUri)
+                }
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+                addFlags(Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
+            }
+            try {
+                startActivity(pickerIntent)
+                return true
+            } catch (_: Exception) {
+                false
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /** document URI -> 同目录的 tree URI，供 EXTRA_INITIAL_URI 使用。 */
+    private fun buildTreeDocumentUri(documentUri: Uri): Uri? {
+        return try {
+            val authority = documentUri.authority ?: return null
+            val documentId = DocumentsContract.getDocumentId(documentUri)
+            DocumentsContract.buildTreeDocumentUri(authority, documentId)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /** 把内部/SD 卡存储路径转成 externalstorage provider 的 document URI。 */
+    private fun buildExternalStorageDocumentUri(file: File): Uri? {
+        return try {
+            val canonical = file.canonicalPath
+            val authority = "com.android.externalstorage.documents"
+
+            fun build(root: String, idPrefix: String): Uri? = when {
+                canonical == root ->
+                    DocumentsContract.buildDocumentUri(authority, "$idPrefix:")
+                canonical.startsWith("$root${File.separator}") ->
+                    DocumentsContract.buildDocumentUri(
+                        authority,
+                        "$idPrefix:${canonical.substring(root.length + 1)}",
+                    )
+                else -> null
+            }
+
+            build(Environment.getExternalStorageDirectory().canonicalPath, "primary")
+                ?.let { return it }
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val storageManager = getSystemService(StorageManager::class.java)
+                for (volume in storageManager.storageVolumes) {
+                    val root = volume.directory?.canonicalPath ?: continue
+                    build(root, volume.uuid ?: "primary")?.let { return it }
+                }
+            }
+            null
+        } catch (_: Exception) {
+            null
+        }
     }
 
     private inner class AudioEffectsHandler : MethodChannel.MethodCallHandler,
