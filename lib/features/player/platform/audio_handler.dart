@@ -18,7 +18,11 @@ class MusicAudioHandler extends BaseAudioHandler
       StreamController<String>.broadcast();
 
   DateTime? _lastPositionBroadcast;
-  static const _positionBroadcastInterval = Duration(milliseconds: 200);
+
+  /// MediaSession updates are expensive binder work; 1Hz is the
+  /// audio_service recommendation. UI keeps its own smooth clock.
+  static const _positionBroadcastInterval = Duration(seconds: 1);
+  String? _lastStateSignature;
 
   Stream<Duration> get positionStream => _player.positionStream;
   Stream<Duration> get bufferedPositionStream => _player.bufferedPositionStream;
@@ -73,7 +77,13 @@ class MusicAudioHandler extends BaseAudioHandler
   }
 
   Future<void> _init() async {
-    _player.playbackEventStream.listen((event) {
+    // Only broadcast on actual state changes. The previous
+    // playbackEventStream listener was unthrottled and could fire several
+    // times per second, rebuilding the Android notification each time.
+    _player.playerStateStream.listen((state) {
+      final signature = '${state.playing}:${state.processingState}';
+      if (signature == _lastStateSignature) return;
+      _lastStateSignature = signature;
       _broadcastState();
     });
 
@@ -659,6 +669,23 @@ class MusicAudioHandler extends BaseAudioHandler
     debugPrint('MusicAudioHandler: 停止播放');
     await _player.stop();
     await super.stop();
+  }
+
+  /// 用户从最近任务里划掉应用 / 系统回收任务栈时由 audio_service 回调。
+  ///
+  /// 这是「清除后台」场景唯一可靠的落盘时机：Flutter 的
+  /// `didChangeAppLifecycleState` 在部分 ROM 上会直接被跳过，进程随即被杀，
+  /// 进度就丢了。
+  VoidCallback? onTaskRemovedRequested;
+
+  @override
+  Future<void> onTaskRemoved() async {
+    try {
+      onTaskRemovedRequested?.call();
+    } catch (e) {
+      debugPrint('[MusicAudioHandler] onTaskRemoved save error: $e');
+    }
+    await super.onTaskRemoved();
   }
 
   /// 清空整个媒体会话：停止播放并彻底抹掉通知栏 / 系统媒体控制里的曲目信息。

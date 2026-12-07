@@ -1,10 +1,15 @@
 import 'dart:async';
 
+import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../models/lyric_line.dart';
 import '../services/ttml_parser.dart';
 import '../../../../core/network/music_api_service.dart';
+
+/// 顶层函数供 `compute` 使用：实例方法里的闭包会把 `TtmlDbService`
+/// （内含 Dio / HttpClient）一并带进 isolate，属于不可发送对象。
+List<LyricLine> _parseTtmlOffUi(String text) => parseTtml(text);
 
 class TtmlDbService {
   final MusicApiService _apiService = MusicApiService();
@@ -27,26 +32,60 @@ class TtmlDbService {
     'tx': 'qq-lyrics',
   };
 
+  /// 镜像错峰间隔：给首选 CDN 一个先手机会，未命中再逐个补位。
+  static const int _mirrorStaggerMs = 220;
+
   Future<List<LyricLine>?> fetchTtmlLyrics(String source, String songId) async {
     final dir = _platformDirs[source];
     if (dir == null || songId.isEmpty) return null;
 
-    // 并行请求所有镜像，取第一个成功结果。
-    // 旧实现串行 for + 每镜像 2 次重试退避（1s + 2s），单次 miss 至少烧掉
-    // 12s 纯 sleep；外层只有 4s 预算时后续镜像根本没机会尝试，命中率骤降。
+    // 错峰竞速：首个镜像立即请求，其余每隔 [_mirrorStaggerMs] 依次启动。
+    // jsDelivr 通常 100~300ms 内命中，命中后其余镜像和定时器全部取消，
+    // 每首歌从固定 4 份并发请求降到 1~2 份（省流量、省电、降低低端机
+    // 同时解析多个 CDN 连接的抖动）。
     final completer = Completer<List<LyricLine>?>();
+    final cancelToken = CancelToken();
+    final timers = <Timer>[];
     var remaining = _mirrors.length;
-    for (final mirror in _mirrors) {
-      unawaited(
-        _tryMirror(source, mirror, dir, songId).then((lines) {
-          if (lines != null && !completer.isCompleted) {
-            completer.complete(lines);
-          }
-          if (--remaining == 0 && !completer.isCompleted) {
-            completer.complete(null);
-          }
-        }),
-      );
+
+    void finish(List<LyricLine>? lines) {
+      if (completer.isCompleted) return;
+      for (final t in timers) {
+        t.cancel();
+      }
+      timers.clear();
+      cancelToken.cancel('TTML lookup resolved');
+      completer.complete(lines);
+    }
+
+    Future<void> startMirror(String mirror) async {
+      if (completer.isCompleted) return;
+      List<LyricLine>? lines;
+      try {
+        lines = await _tryMirror(source, mirror, dir, songId, cancelToken);
+      } catch (_) {
+        lines = null;
+      }
+      if (lines != null) {
+        finish(lines);
+        return;
+      }
+      if (completer.isCompleted) return;
+      if (--remaining == 0) finish(null);
+    }
+
+    for (var i = 0; i < _mirrors.length; i++) {
+      final mirror = _mirrors[i];
+      if (i == 0) {
+        unawaited(startMirror(mirror));
+      } else {
+        timers.add(
+          Timer(
+            Duration(milliseconds: _mirrorStaggerMs * i),
+            () => unawaited(startMirror(mirror)),
+          ),
+        );
+      }
     }
     return completer.future;
   }
@@ -56,13 +95,17 @@ class TtmlDbService {
     String mirror,
     String dir,
     String songId,
+    CancelToken cancelToken,
   ) async {
     try {
       final url = '$mirror/$dir/$songId.ttml';
-      final text = await _apiService.getPlainText(url);
+      final text = await _apiService.getPlainText(
+        url,
+        cancelToken: cancelToken,
+      );
       if (text == null || text.isEmpty || text.length < 100) return null;
 
-      final lines = parseTtml(text);
+      final lines = await compute(_parseTtmlOffUi, text);
       if (lines.isEmpty) return null;
 
       debugPrint(

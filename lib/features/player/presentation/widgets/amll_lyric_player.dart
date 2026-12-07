@@ -35,7 +35,7 @@ class AmllLyricPlayer extends StatefulWidget {
     this.fontWeight = 600,
     this.showTranslation = true,
     this.showRoman = true,
-    this.enableBlur = true,
+    this.enableBlur = false,
     this.enableScale = true,
     this.enableJumpLyric = false,
     this.centerAlign = false,
@@ -55,8 +55,11 @@ class AmllLyricPlayerState extends State<AmllLyricPlayer>
   int _linesSig = 0;
   int _anchorPositionMs = 0;
   int _anchorWallMs = 0;
+
+  /// The WebView owns a 60fps clock; Dart only re-anchors at this interval.
+  static const int _anchorPushIntervalMs = 1000;
+  int _lastAnchorPushMs = 0;
   late final Ticker _ticker;
-  int _tickerSkip = 0;
   bool _timeUpdateInFlight = false;
   bool _userScrollingLyrics = false;
   int _suppressTimeUpdatesUntilMs = 0;
@@ -73,8 +76,20 @@ class AmllLyricPlayerState extends State<AmllLyricPlayer>
   /// （字体 12MB、JS bundle 363KB，直接编码会产生几十到几百毫秒的卡顿）。
   static String _encodeB64(Uint8List bytes) => base64Encode(bytes);
 
+  /// WebView 注入用字体资源。
+  ///
+  /// 这里刻意与 Flutter 侧注册的 `assets/fonts/lyricfont.ttf` 分开：
+  /// - Flutter（非 AMLL 备用渲染）只能解析 TrueType，用静态 wght=700 的
+  ///   2.4MB TTF（原可变字体 7.4MB 的 gvar 表占 4.55MB，而本项目从未
+  ///   使用 `FontVariation`，字形结果完全一致）。
+  /// - WebView 支持 WOFF2，同一款可变字体压缩后 2.8MB，注入的 base64
+  ///   从 9.9MB 降到 3.7MB，减少平台通道拷贝与常驻堆。
+  static const String _lyricFontAsset = 'assets/fonts/lyricfont.woff2';
+  static const String _pingFangFontAsset =
+      'assets/fonts/PingFangSC-Semibold.woff2';
+
   /// 字体 base64 静态缓存：整个会话只编码一次。
-  /// 之前每个 WebView 实例都会重复对 12MB 字体做 base64 编码并构造
+  /// 之前每个 WebView 实例都会重复对大字体做 base64 编码并构造
   /// 巨型 JS 字符串，是歌词页初始化卡顿的主因。
   static final Map<String, String> _fontB64Cache = {};
 
@@ -191,6 +206,41 @@ try{eval(atob("$jsB64"))}catch(e){}
   window.addEventListener('pointerup',end,{passive:true,capture:true});
   window.addEventListener('pointercancel',end,{passive:true,capture:true});
 })();
+(function(){
+  // Compatibility clock for the checked-in amll-bundle.js, which predates
+  // the native setAnchor() API in amll_bridge/src/entry.js. Once the bundle
+  // is rebuilt this shim disables itself automatically.
+  var bridge=window.AmllBridge;
+  if(!bridge||bridge.__mintClockGuardInstalled)return;
+  bridge.__mintClockGuardInstalled=true;
+  if(typeof bridge.setAnchor==='function')return;
+  var rawSet=bridge.setCurrentTime.bind(bridge);
+  var rawPlaying=bridge.setPlaying.bind(bridge);
+  var base=0, anchorTick=performance.now(), playing=false, raf=0;
+  bridge.setAnchor=function(ms,isPlaying){
+    base=Number(ms)||0; anchorTick=performance.now();
+    if(isPlaying!==undefined){
+      var p=!!isPlaying;
+      if(p!==playing){playing=p;rawPlaying(p);}
+    }
+    rawSet(base,true);
+  };
+  bridge.setPlaying=function(p){
+    playing=!!p; anchorTick=performance.now(); rawPlaying(p);
+  };
+  function blocked(){
+    return typeof bridge.isUserInteracting==='function'&&bridge.isUserInteracting();
+  }
+  function loop(now){
+    if(playing&&!blocked())rawSet(base+(now-anchorTick),true);
+    raf=requestAnimationFrame(loop);
+  }
+  raf=requestAnimationFrame(loop);
+  document.addEventListener('visibilitychange',function(){
+    if(document.hidden){if(raf){cancelAnimationFrame(raf);raf=0;}}
+    else if(!raf){raf=requestAnimationFrame(loop);}
+  });
+})();
 </script>
 </body>
 </html>''';
@@ -228,9 +278,9 @@ try{eval(atob("$jsB64"))}catch(e){}
     _fontsPrewarmed = true;
     try {
       if (fontFamily == 'lyricfont') {
-        await _fontBase64('assets/fonts/lyricfont.ttf');
+        await _fontBase64(_lyricFontAsset);
       } else if (fontFamily == 'PingFangSC-Semibold') {
-        await _fontBase64('assets/fonts/PingFangSC-Semibold.woff2');
+        await _fontBase64(_pingFangFontAsset);
       }
     } catch (e) {
       debugPrint('[AMLL] prewarmFonts error: $e');
@@ -280,7 +330,7 @@ try{eval(atob("$jsB64"))}catch(e){}
     _interactionSettleTimer?.cancel();
     _interactionSettleTimer = Timer(_interactionSettleDuration, () {
       if (!_disposed && widget.isActive) {
-        _sendCurrentTime(force: true);
+        unawaited(_sendAnchor(force: true));
       }
     });
   }
@@ -324,31 +374,35 @@ try{eval(atob("$jsB64"))}catch(e){}
       return;
     }
     if (_shouldSuppressTimeUpdates) return;
-    _tickerSkip++;
-    if (_tickerSkip % 3 != 0) return;
-    if (_timeUpdateInFlight) return;
-    _sendCurrentTime();
+    final now = DateTime.now().millisecondsSinceEpoch;
+    if (now - _lastAnchorPushMs < _anchorPushIntervalMs) return;
+    unawaited(_sendAnchor());
   }
 
-  void _sendCurrentTime({bool force = false}) {
+  /// Push a single anchor; the WebView interpolates it at display refresh rate.
+  /// This replaces ~20 evaluateJavascript calls/s with ~1/s while making the
+  /// word-by-word highlight smoother (60fps instead of 20fps).
+  Future<void> _sendAnchor({bool force = false}) async {
     if (_disposed || !widget.isActive || !_ready || _controller == null) {
       return;
     }
     if (!force && _shouldSuppressTimeUpdates) return;
     if (_timeUpdateInFlight) return;
     final now = DateTime.now().millisecondsSinceEpoch;
-    final smoothTimeMs = _anchorPositionMs + now - _anchorWallMs;
+    if (!force && now - _lastAnchorPushMs < _anchorPushIntervalMs) return;
+    _lastAnchorPushMs = now;
+    final anchorMs = _anchorPositionMs + now - _anchorWallMs;
     _timeUpdateInFlight = true;
     final controller = _controller!;
-    unawaited(
-      controller
-          .evaluateJavascript(
-            source:
-                'AmllBridge.setCurrentTime($smoothTimeMs${force ? ',true' : ''})',
-          )
-          .catchError((_) {})
-          .whenComplete(() => _timeUpdateInFlight = false),
-    );
+    try {
+      await controller.evaluateJavascript(
+        source:
+            'AmllBridge.setAnchor($anchorMs,${widget.isPlaying ? 'true' : 'false'})',
+      );
+    } catch (_) {
+    } finally {
+      _timeUpdateInFlight = false;
+    }
   }
 
   Future<void> _sendAll() async {
@@ -402,7 +456,6 @@ try{eval(atob("$jsB64"))}catch(e){}
   /// 是静态帧，不会与 Flutter 合成器不同步而闪烁。
   Future<void> freeze() async {
     _ticker.stop();
-    _tickerSkip = 0;
     final controller = _controller;
     if (controller == null || _disposed) return;
     try {
@@ -419,7 +472,6 @@ try{eval(atob("$jsB64"))}catch(e){}
     if (_disposed) return;
     if (!active) {
       _ticker.stop();
-      _tickerSkip = 0;
       _interactionSettleTimer?.cancel();
       _userScrollingLyrics = false;
       _suppressTimeUpdatesUntilMs = 0;
@@ -455,7 +507,7 @@ try{eval(atob("$jsB64"))}catch(e){}
   /// 关键优化：
   /// - 用户选择「系统默认」时跳过整个注入（12MB 字体完全不用加载）；
   /// - base64 编码移到后台 isolate 并静态缓存（整个会话只编码一次），
-  ///   避免每个 WebView 实例在 UI 线程编码 12MB 字体导致初始化卡顿。
+  ///   避免每个 WebView 实例在 UI 线程编码数 MB 字体导致初始化卡顿。
   /// - 注册时使用 weight:'100 900' 范围描述符，
   ///   让单一 Regular/Bold 字重文件匹配所有 CSS 字重请求，
   ///   然后靠 font-synthesis:weight 合成不同粗细。
@@ -468,14 +520,14 @@ try{eval(atob("$jsB64"))}catch(e){}
 
     if (needLyricfont) {
       try {
-        final ttfB64 = await _fontBase64('assets/fonts/lyricfont.ttf');
+        final woff2B64 = await _fontBase64(_lyricFontAsset);
         if (!_canUseWebView) return;
         await _controller!.evaluateJavascript(
           source:
               """
 (async function(){
   try{
-    var f=new FontFace('lyricfont','url(data:font/ttf;base64,$ttfB64)',{weight:'100 900',style:'normal'});
+    var f=new FontFace('lyricfont','url(data:font/woff2;base64,$woff2B64) format("woff2")',{weight:'100 900',style:'normal'});
     f.display='swap';
     await f.load();
     document.fonts.add(f);
@@ -496,9 +548,7 @@ try{eval(atob("$jsB64"))}catch(e){}
 
     if (needPingFang) {
       try {
-        final woff2B64 = await _fontBase64(
-          'assets/fonts/PingFangSC-Semibold.woff2',
-        );
+        final woff2B64 = await _fontBase64(_pingFangFontAsset);
         if (!_canUseWebView) return;
         await _controller!.evaluateJavascript(
           source:
@@ -808,16 +858,20 @@ try{eval(atob("$jsB64"))}catch(e){}
       _setActive(widget.isActive);
     }
     if (!widget.isActive) return;
-    if (oldWidget.currentTimeMs != widget.currentTimeMs ||
-        oldWidget.isPlaying != widget.isPlaying) {
+    final playChanged = oldWidget.isPlaying != widget.isPlaying;
+    final seeked = (widget.currentTimeMs - oldWidget.currentTimeMs).abs() > 500;
+    if (oldWidget.currentTimeMs != widget.currentTimeMs || playChanged) {
       _syncAnchor(widget.currentTimeMs, widget.isPlaying);
     }
     if (!_ready || _controller == null) return;
     if (oldWidget.isVisible != widget.isVisible) {
       _setVisible(widget.isVisible);
     }
-    if (oldWidget.isPlaying != widget.isPlaying) {
+    if (playChanged) {
       _sendPlaying(widget.isPlaying);
+      unawaited(_sendAnchor(force: true));
+    } else if (seeked) {
+      unawaited(_sendAnchor(force: true));
     }
     final displayChanged =
         oldWidget.showTranslation != widget.showTranslation ||
@@ -836,10 +890,14 @@ try{eval(atob("$jsB64"))}catch(e){}
     if (configChanged) {
       _sendConfig();
     }
-    final s = _makeSignature(widget.lines);
-    if (s != _linesSig) {
-      _linesSig = s;
-      _sendLyricLines();
+    // The parent rebuilds on the 200ms position tick; avoid hashing every
+    // lyric line on every tick when the list instance did not change.
+    if (!identical(oldWidget.lines, widget.lines)) {
+      final s = _makeSignature(widget.lines);
+      if (s != _linesSig) {
+        _linesSig = s;
+        _sendLyricLines();
+      }
     }
   }
 

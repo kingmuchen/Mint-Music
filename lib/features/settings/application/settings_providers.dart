@@ -133,7 +133,7 @@ final equalizerCustomPresetsProvider =
 final lyricFontSizeProvider = StateProvider<double>((ref) => 1.0);
 final lyricShowTranslationProvider = StateProvider<bool>((ref) => true);
 final lyricShowRomanProvider = StateProvider<bool>((ref) => false);
-final lyricEnableBlurProvider = StateProvider<bool>((ref) => true);
+final lyricEnableBlurProvider = StateProvider<bool>((ref) => false);
 final lyricEnableScaleProvider = StateProvider<bool>((ref) => true);
 final lyricCenterAlignProvider = StateProvider<bool>((ref) => true);
 final amllCenterAlignProvider = StateProvider<bool>((ref) => false);
@@ -155,8 +155,9 @@ final appearanceBgAnimationProvider = StateProvider<bool>((ref) => true);
 ///
 /// 整体作为一个对象持久化(见 [SettingsService.setDesktopLyricSettings]),
 /// 避免为每个子项各建一个 provider 与 prefs key。
-final desktopLyricSettingsProvider =
-    StateProvider<DesktopLyricSettings>((ref) => DesktopLyricSettings.defaults);
+final desktopLyricSettingsProvider = StateProvider<DesktopLyricSettings>(
+  (ref) => DesktopLyricSettings.defaults,
+);
 
 // -- auto cache music --
 final autoCacheMusicProvider = StateProvider<bool>((ref) => true);
@@ -211,7 +212,7 @@ final fullScreenBackgroundModeProvider =
 
 // -- app version (loaded once) --
 final appVersionProvider = FutureProvider<String>((ref) async {
-  return '1.2.2';
+  return '1.2.3';
 });
 
 class EqPreset {

@@ -1,12 +1,17 @@
 import 'dart:convert';
 import 'dart:io';
-import 'dart:typed_data';
 import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 import 'package:on_audio_query/on_audio_query.dart';
 import 'package:path/path.dart' as p;
 import 'package:shared_preferences/shared_preferences.dart';
 import '../../player/domain/models/song.dart';
+import 'local_library_database.dart';
+
+/// 顶层函数供 `compute` 使用：实例方法里的闭包会把仓库实例（含 DB / 缓存）
+/// 一并序列化，可能触发 isolate 的 unsendable 限制。
+List<dynamic> _decodeLegacySongsJson(String raw) =>
+    jsonDecode(raw) as List<dynamic>;
 
 class ScanProgress {
   final int processed;
@@ -60,29 +65,44 @@ class LocalMusicRepository {
   static const _songsKey = 'local_music_songs';
 
   final OnAudioQuery _audioQuery = OnAudioQuery();
+  final LocalLibraryDatabase _db = LocalLibraryDatabase();
 
   final Set<String> _scannedDirs = {};
   final Map<String, Song> _songsMap = {};
-  bool _initialized = false;
+  Future<void>? _initFuture;
   bool _isScanning = false;
   ScanProgressCallback? onScanProgress;
   BatchMatchProgressCallback? onBatchMatchProgress;
 
-  Future<void> init() async {
-    if (_initialized) return;
+  Future<void> init() {
+    return _initFuture ??= _init();
+  }
+
+  Future<void> _init() async {
     final prefs = await SharedPreferences.getInstance();
     final dirsJson = prefs.getStringList(_dirsKey) ?? [];
     _scannedDirs.addAll(dirsJson);
 
-    final songsJson = prefs.getString(_songsKey);
-    if (songsJson != null) {
-      final list = jsonDecode(songsJson) as List;
-      for (final s in list) {
-        final song = Song.fromJson(s as Map<String, dynamic>);
-        _songsMap[song.id] = song;
+    final songs = await _db.loadAll();
+    for (final song in songs) {
+      _songsMap[song.id] = song;
+    }
+
+    // One-time migration from the old whole-table SharedPreferences blob.
+    if (_songsMap.isEmpty) {
+      final legacyJson = prefs.getString(_songsKey);
+      if (legacyJson != null) {
+        final list = await compute(_decodeLegacySongsJson, legacyJson);
+        for (final s in list) {
+          final song = Song.fromJson(s as Map<String, dynamic>);
+          _songsMap[song.id] = song;
+        }
+        if (_songsMap.isNotEmpty) {
+          await _db.replaceAll(_songsMap.values);
+          await prefs.remove(_songsKey);
+        }
       }
     }
-    _initialized = true;
   }
 
   List<Song> getLocalSongs() {
@@ -102,6 +122,12 @@ class LocalMusicRepository {
             s.artist.toLowerCase().contains(q) ||
             s.album.toLowerCase().contains(q))
         .toList();
+  }
+
+  /// SQLite search runs off the UI isolate; use this for interactive queries.
+  Future<List<Song>> searchLocalAsync(String query) async {
+    await init();
+    return _db.search(query);
   }
 
   List<String> getScannedDirectories() {
@@ -245,6 +271,9 @@ class LocalMusicRepository {
             hasCover: false,
             coverKey: _genCoverKey(filePath),
             mediaStoreId: audio.id,
+            // MediaStore.DATE_ADDED：文件加入媒体库的时间（毫秒）。
+            // 旧设备可能返回 null，按「添加日期」排序时这些歌曲排末尾。
+            dateAdded: audio.dateAdded,
             bitrate: _inferBitrateFromExtension(filePath),
           );
 
@@ -296,7 +325,7 @@ class LocalMusicRepository {
   Future<void> clearIndex() async {
     await init();
     _songsMap.clear();
-    await _saveIndex();
+    await _db.deleteAll();
   }
 
   /// [forceOverwrite] 为 true 时直接覆盖所有字段（用于精准匹配等用户主动操作），
@@ -313,7 +342,7 @@ class LocalMusicRepository {
         _songsMap[song.id] = song;
       }
     }
-    await _saveIndex();
+    await _db.upsertAll([_songsMap[song.id]!]);
   }
 
   /// 从本地音乐库删除歌曲，并尽力删除磁盘上的音频文件。
@@ -323,7 +352,7 @@ class LocalMusicRepository {
     final song = _songsMap[id];
     if (song == null) return false;
     _songsMap.remove(id);
-    await _saveIndex();
+    await _db.deleteByIds([id]);
 
     final filePath = song.filePath;
     if (filePath != null && filePath.isNotEmpty) {
@@ -341,22 +370,24 @@ class LocalMusicRepository {
 
   /// 批量删除本地歌曲，返回实际从索引中移除的数量。
   ///
-  /// 与逐首调用 [deleteSong] 的区别：索引只写一次。索引是全量 JSON 落盘，
-  /// 批量删除时逐首写盘会让耗时随数量线性放大。
+  /// 与逐首调用 [deleteSong] 的区别：SQLite 删除合并为一个批量事务，
+  /// 批量删除时不会反复写库。
   Future<int> deleteSongs(Iterable<String> ids) async {
     await init();
     final filePaths = <String>[];
+    final removedIds = <String>[];
     var removed = 0;
     for (final id in ids) {
       final song = _songsMap.remove(id);
       if (song == null) continue;
       removed++;
+      removedIds.add(id);
       final filePath = song.filePath;
       if (filePath != null && filePath.isNotEmpty) filePaths.add(filePath);
     }
     if (removed == 0) return 0;
 
-    await _saveIndex();
+    await _db.deleteByIds(removedIds);
     for (final filePath in filePaths) {
       try {
         final file = File(filePath);
@@ -396,14 +427,14 @@ class LocalMusicRepository {
       channels: a.channels ?? b.channels,
       year: a.year ?? b.year,
       mediaStoreId: a.mediaStoreId ?? b.mediaStoreId,
+      // DATE_ADDED 来自扫描结果，优先取新扫描到的值。
+      dateAdded: b.dateAdded ?? a.dateAdded,
     );
   }
 
   Future<void> _saveIndex() async {
     await _saveDirs();
-    final prefs = await SharedPreferences.getInstance();
-    final songsJson = jsonEncode(_songsMap.values.map((s) => s.toJson()).toList());
-    await prefs.setString(_songsKey, songsJson);
+    await _db.replaceAll(_songsMap.values);
   }
 
   Future<void> _saveDirs() async {

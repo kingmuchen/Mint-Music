@@ -39,6 +39,19 @@ class MusicCoverImage extends StatefulWidget {
     this.filterQuality = FilterQuality.medium,
   });
 
+  /// Apply quality-tier decode/cache limits. Called from App.build().
+  static void configureCacheBudget({
+    required int maxBytes,
+    required int defaultDecodeDimension,
+    required int maxDecodeDimension,
+  }) {
+    _MusicCoverImageState.configureCacheBudget(
+      maxBytes: maxBytes,
+      defaultDecodeDimension: defaultDecodeDimension,
+      maxDecodeDimension: maxDecodeDimension,
+    );
+  }
+
   @override
   State<MusicCoverImage> createState() => _MusicCoverImageState();
 }
@@ -46,8 +59,24 @@ class MusicCoverImage extends StatefulWidget {
 class _MusicCoverImageState extends State<MusicCoverImage> {
   static final LinkedHashMap<String, Uint8List> _cache = LinkedHashMap();
   static final Map<String, List<void Function(Uint8List)>> _pending = {};
-  static const int _maxCacheBytes = 24 * 1024 * 1024;
+  static int _maxCacheBytes = 24 * 1024 * 1024;
   static int _cacheBytes = 0;
+  static int _defaultDecodeDimension = 256;
+  static int _maxDecodeDimension = 1024;
+
+  static void configureCacheBudget({
+    required int maxBytes,
+    required int defaultDecodeDimension,
+    required int maxDecodeDimension,
+  }) {
+    _maxCacheBytes = maxBytes;
+    _defaultDecodeDimension = defaultDecodeDimension;
+    _maxDecodeDimension = maxDecodeDimension;
+    while (_cacheBytes > _maxCacheBytes && _cache.isNotEmpty) {
+      final oldest = _cache.remove(_cache.keys.first);
+      if (oldest != null) _cacheBytes -= oldest.length;
+    }
+  }
 
   static final Dio _dio = Dio(
     BaseOptions(
@@ -70,6 +99,7 @@ class _MusicCoverImageState extends State<MusicCoverImage> {
   Uint8List? _bytes;
   bool _loading = true;
   String? _lastKey;
+  CancelToken? _activeCancelToken;
 
   @override
   void initState() {
@@ -89,6 +119,9 @@ class _MusicCoverImageState extends State<MusicCoverImage> {
 
   void _load() {
     final url = widget.url;
+    // A reused list cell may switch URLs while the previous image is still
+    // downloading; cancel that socket instead of letting stale bytes win.
+    _activeCancelToken?.cancel('cover request replaced');
 
     // Case 1: 无 URL — 从 CoverCacheService 获取（MediaStore 提取）
     if (url == null || url.isEmpty) {
@@ -138,6 +171,9 @@ class _MusicCoverImageState extends State<MusicCoverImage> {
       return;
     }
 
+    final cancelToken = CancelToken();
+    _activeCancelToken = cancelToken;
+
     _pending[cacheKey] = [];
     _loading = true;
 
@@ -148,7 +184,7 @@ class _MusicCoverImageState extends State<MusicCoverImage> {
     }
 
     // 网络 URL
-    _fetchImage(url, cacheKey);
+    _fetchImage(url, cacheKey, cancelToken);
   }
 
   bool _isLocalPath(String path) {
@@ -245,7 +281,11 @@ class _MusicCoverImageState extends State<MusicCoverImage> {
     }
   }
 
-  Future<void> _fetchImage(String imageUrl, String cacheKey) async {
+  Future<void> _fetchImage(
+    String imageUrl,
+    String cacheKey,
+    CancelToken cancelToken,
+  ) async {
     // URL 处理：Referer 头、CDN 降级
     var needsReferer = imageUrl.contains('music.126.net');
     if (needsReferer && imageUrl.startsWith('http://')) {
@@ -268,6 +308,7 @@ class _MusicCoverImageState extends State<MusicCoverImage> {
       final response = await dio.get<List<int>>(
         imageUrl,
         options: options,
+        cancelToken: cancelToken,
       );
 
       if (response.data == null) {
@@ -295,12 +336,14 @@ class _MusicCoverImageState extends State<MusicCoverImage> {
 
       _notifyPending(cacheKey, bytes);
     } catch (e) {
+      if (cancelToken.isCancelled) return;
       if (!needsReferer) {
         try {
           debugPrint('[MusicCoverImage] 首次加载失败，带 User-Agent 重试: $imageUrl');
           final response = await _refererDio.get<List<int>>(
             imageUrl,
             options: Options(responseType: ResponseType.bytes),
+            cancelToken: cancelToken,
           );
           if (response.data != null && response.data!.length >= 100) {
             final bytes = Uint8List.fromList(response.data!);
@@ -331,6 +374,12 @@ class _MusicCoverImageState extends State<MusicCoverImage> {
   }
 
   @override
+  void dispose() {
+    _activeCancelToken?.cancel('cover widget disposed');
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
     if (_loading && _bytes == null) {
       return widget.errorWidget ?? _buildPlaceholder();
@@ -340,29 +389,55 @@ class _MusicCoverImageState extends State<MusicCoverImage> {
       return widget.errorWidget ?? _buildPlaceholder();
     }
 
-    final image = Image.memory(
+    if (widget.cacheWidth != null && widget.cacheHeight != null) {
+      return _wrapImage(_buildImage(widget.cacheWidth!, widget.cacheHeight!));
+    }
+
+    // 未显式指定解码尺寸时，按「实际布局尺寸 × 设备像素比」解码。
+    // 之前一律落到档位默认值（Android medium = 128px），自适应尺寸的场景
+    // （歌单卡片、轮播图等）等于把 ~500px 的显示区域交给 128px 的位图放大，
+    // 看起来就是一片模糊。
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final dpr = MediaQuery.maybeDevicePixelRatioOf(context) ?? 2.0;
+        final width = widget.width ?? constraints.maxWidth;
+        final height = widget.height ?? constraints.maxHeight;
+        return _wrapImage(
+          _buildImage(
+            _decodeDimension(width, dpr),
+            _decodeDimension(height, dpr),
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _buildImage(int cacheWidth, int cacheHeight) {
+    return Image.memory(
       _bytes!,
       width: widget.width,
       height: widget.height,
       fit: widget.fit,
       gaplessPlayback: true,
-      cacheWidth: widget.cacheWidth ?? _decodeDimension(widget.width),
-      cacheHeight: widget.cacheHeight ?? _decodeDimension(widget.height),
+      cacheWidth: cacheWidth,
+      cacheHeight: cacheHeight,
       filterQuality: widget.filterQuality,
     );
+  }
 
+  Widget _wrapImage(Widget image) {
     if (widget.borderRadius != null) {
       return ClipRRect(borderRadius: widget.borderRadius!, child: image);
     }
-
     return image;
   }
 
-  static int _decodeDimension(double? dimension) {
+  static int _decodeDimension(double? dimension, [double dpr = 2.0]) {
     if (dimension == null || !dimension.isFinite || dimension <= 0) {
-      return 512;
+      return _defaultDecodeDimension;
     }
-    return (dimension * 2).round().clamp(64, 1024);
+    final ratio = dpr.isFinite && dpr > 0 ? dpr : 2.0;
+    return (dimension * ratio).round().clamp(48, _maxDecodeDimension);
   }
 
   Widget _buildPlaceholder() {

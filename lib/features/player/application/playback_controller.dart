@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:just_audio/just_audio.dart';
@@ -19,9 +20,39 @@ import '../../settings/application/settings_providers.dart';
 import 'auto_switch_source_service.dart';
 import '../../local/application/local_providers.dart';
 
+/// 播放记忆的编码/解码必须放在顶层函数里配合 `compute` 使用。
+///
+/// `Isolate.run(() => ...)` 会把闭包所在的外层上下文一起序列化；本文件里的
+/// 外层上下文持有 `ref`、`MusicAudioHandler`（内部有 rxdart `BehaviorSubject`）
+/// 等不可发送对象，会直接抛
+/// `Illegal argument in isolate message: object is unsendable`。
+/// 顶层函数没有上下文，只有入参会被发送。
+String _encodePlaybackStateJson(Map<String, dynamic> data) => jsonEncode(data);
+
+Map<String, dynamic> _decodePlaybackStateJson(String raw) =>
+    jsonDecode(raw) as Map<String, dynamic>;
+
+class _PrefetchedUrl {
+  _PrefetchedUrl(this.candidates);
+
+  final List<PluginMusicUrlResult> candidates;
+  final DateTime createdAt = DateTime.now();
+
+  static const _ttl = Duration(seconds: 45);
+
+  bool get isFresh => DateTime.now().difference(createdAt) < _ttl;
+}
+
 final audioHandlerProvider = Provider<MusicAudioHandler>((ref) {
   return audioHandler;
 });
+
+/// Low-frequency position for UI layers that only need a time anchor
+/// (lyrics / WebView). The high-frequency position stays inside
+/// PlaybackState for progress bars and internal playback logic.
+final playbackPositionProvider = StateProvider<Duration>(
+  (ref) => Duration.zero,
+);
 
 bool _hasPlayableUrl(String? url) => url != null && url.isNotEmpty;
 
@@ -34,6 +65,9 @@ final playbackControllerProvider =
         musicSourceManager,
         audioEffectService,
       );
+      controller.onCoarsePosition = (position) {
+        ref.read(playbackPositionProvider.notifier).state = position;
+      };
       controller.onSongPlayed = (song) {
         ref.read(recentlyPlayedProvider.notifier).addToHistory(song);
       };
@@ -139,30 +173,83 @@ final playbackControllerProvider =
             controller.setRememberProgress(svc.getRememberProgress());
             controller.setAutoQualityDowngrade(svc.getAutoQualityDowngrade());
             unawaited(controller.setSpeed(svc.getPlaybackSpeed()));
-            controller.onSavePlaybackState = (data) {
-              svc.setLastPlaybackStateJson(jsonEncode(data));
-            };
-            controller.onRestorePlaybackState = () {
-              final raw = svc.getLastPlaybackStateJson();
-              if (raw == null || raw.isEmpty) return null;
-              try {
-                return jsonDecode(raw) as Map<String, dynamic>;
-              } catch (_) {
-                return null;
+            var playbackStateSaveSeq = 0;
+            controller.onSavePlaybackState = (data, urgent) {
+              if (urgent) {
+                // 进程随时可能被杀（划掉后台 / 退出）：同步编码 + 立即写入，
+                // 不再等 isolate 启动，避免「编码还没跑完进程就没了」。
+                try {
+                  final encoded = jsonEncode(data);
+                  unawaited(svc.setLastPlaybackStateJson(encoded));
+                  debugPrint(
+                    '[PlaybackMemory] urgent write ${encoded.length}B',
+                  );
+                } catch (e) {
+                  debugPrint('[PlaybackMemory] urgent write failed: $e');
+                }
+                return;
               }
+              final seq = ++playbackStateSaveSeq;
+              unawaited(
+                // 必须用 compute + 顶层函数：`Isolate.run` 会把闭包所在的
+                // 外层上下文一起序列化，而这里的外层上下文包含 `ref` /
+                // `MusicAudioHandler`（内含 BehaviorSubject），属于不可发送
+                // 对象，结果是每次后台编码都抛 "Illegal argument in isolate
+                // message"，保存静默失败。
+                compute(_encodePlaybackStateJson, data).then((encoded) async {
+                  // Only the newest snapshot may win; encodes can finish out
+                  // of order because each one spawns its own worker.
+                  if (seq != playbackStateSaveSeq) return;
+                  try {
+                    await svc.setLastPlaybackStateJson(encoded);
+                    debugPrint('[PlaybackMemory] write ${encoded.length}B');
+                  } catch (e) {
+                    debugPrint('[PlaybackMemory] write failed: $e');
+                  }
+                }).catchError((Object e) {
+                  debugPrint('[PlaybackMemory] encode failed: $e');
+                }),
+              );
             };
+            // 从最近任务划掉应用时 audio_service 的回调，是「清除后台」场景
+            // 最可靠的保存时机（Flutter 生命周期回调在部分 ROM 会被跳过）。
+            audioHandler.onTaskRemovedRequested = controller.flushPlaybackState;
+            final persistedStateRaw = svc.getLastPlaybackStateJson();
+            debugPrint(
+              '[PlaybackMemory] restore blob='
+              '${persistedStateRaw?.length ?? 0}B',
+            );
+            Map<String, dynamic>? persistedState;
+            if (persistedStateRaw != null && persistedStateRaw.isNotEmpty) {
+              try {
+                persistedState = await compute(
+                  _decodePlaybackStateJson,
+                  persistedStateRaw,
+                );
+              } catch (e) {
+                debugPrint('[PlaybackMemory] restore decode failed: $e');
+                persistedState = null;
+              }
+            }
+            controller.onRestorePlaybackState = () => persistedState;
             controller.onClearPlaybackState = () =>
                 svc.clearLastPlaybackState();
             // 回调就绪后自动恢复上次播放会话
             // 直接从 SharedPreferences 读取音质，避免 provider 未初始化的竞态
             final persistedQuality = svc.getGlobalQuality();
             final persistedSourceQuality = svc.getSourceQuality();
-            await controller.restoreLastSession(
-              autoPlay: svc.getAutoPlay(),
-              rememberProgress: svc.getRememberProgress(),
-              quality: persistedQuality,
-              sourceQualities: persistedSourceQuality,
-            );
+            try {
+              await controller.restoreLastSession(
+                autoPlay: svc.getAutoPlay(),
+                rememberProgress: svc.getRememberProgress(),
+                quality: persistedQuality,
+                sourceQualities: persistedSourceQuality,
+              );
+            } catch (e, s) {
+              // 之前这里没有兜底：一条脏记录（字段类型变化等）会让整个
+              // 恢复流程抛异常并被外层 catchError 吞掉，表现为「永远恢复不出来」。
+              debugPrint('[PlaybackMemory] restore failed: $e\n$s');
+            }
           })
           .catchError((e) {
             debugPrint('[PlaybackController] settingsService error: $e');
@@ -177,7 +264,9 @@ final playbackControllerProvider =
 // metadata. Quality switching replaces only the transient audio URL, so it
 // must not make player pages behave as if a new song was selected.
 final currentSongIdentityProvider = Provider<int>((ref) {
-  final song = ref.watch(playbackControllerProvider).currentSong;
+  final song = ref.watch(
+    playbackControllerProvider.select((s) => s.currentSong),
+  );
   if (song == null) return 0;
   return Object.hashAll([
     song.id,
@@ -219,7 +308,8 @@ List<String> _chineseNamesToSourceIds(List<String> names) {
       .toList();
 }
 
-class PlaybackController extends StateNotifier<PlaybackState> {
+class PlaybackController extends StateNotifier<PlaybackState>
+    with WidgetsBindingObserver {
   final MusicAudioHandler _audioHandler;
   final MusicSourceManager _musicSourceManager;
   final AudioEffectService _audioEffectService;
@@ -236,32 +326,56 @@ class PlaybackController extends StateNotifier<PlaybackState> {
   void Function(Song)? onSongUpdated;
   void Function(String message, {Color? backgroundColor})? onMessage;
   String Function(String sourceId)? getQualityForSource;
-  void Function(Map<String, dynamic> data)? onSavePlaybackState;
+  /// [urgent] 为 true 时调用方会同步编码并立即写盘（退出/划掉后台等
+  /// 进程可能马上被杀的时机），false 时走后台 isolate 编码。
+  void Function(Map<String, dynamic> data, bool urgent)? onSavePlaybackState;
+  void Function(Duration position)? onCoarsePosition;
   Map<String, dynamic>? Function()? onRestorePlaybackState;
   VoidCallback? onClearPlaybackState;
   Future<void> Function()? onEnsureMusicSourcesReady;
   List<String> Function()? getAvailableSourceIds;
 
   int _currentPlayRequestId = 0;
+  final Map<String, _PrefetchedUrl> _prefetchedUrls = {};
+  final Set<String> _prefetching = {};
+  int _prefetchGeneration = 0;
   int? _qualitySwitchRequestId;
   int _autoNextCount = 0;
   List<String> _activeSourceIds = [];
   bool _settingQueue = false;
   Duration _lastEmittedPosition = Duration.zero;
   static const Duration _positionThrottle = Duration(milliseconds: 200);
+  int _lastCoarsePositionWallMs = 0;
 
   bool _rememberProgress = true;
   bool _autoQualityDowngrade = false;
   bool _needsUrlRefresh = false;
   int? _pendingRestorePosition;
   String? _pendingRestoreSongId;
+
+  /// 已从存档恢复、但用户还没真正开始播放的歌曲。
+  ///
+  /// 恢复只还原队列与 UI（state.position 仍是 0），此时若用户什么都不做
+  /// 直接清后台，强制落盘会以 0 秒覆盖掉存档里 1:15 这样的进度，导致
+  /// 再下次启动点击播放时从头开始。因此在真正起播之前，落盘一律沿用
+  /// 恢复时的进度（CeruMusic 的 `savePositionInterval` 也只在
+  /// `Audio.value.isPlay` 为真时才写 currentTime）。
+  String? _restoredPendingSongId;
+  int _restoredPendingPosition = 0;
   Timer? _saveTimer;
   Timer? _loadingTimer;
 
   /// 看门狗武装时记录的播放位置，用于判断是否真的「没有进度」。
   Duration? _stallBaselinePosition;
-  static const Duration _saveInterval = Duration(seconds: 5);
+
+  /// Persisting the whole queue through SharedPreferences on a 5s timer
+  /// caused periodic O(queue) jsonEncode + disk IO jank on low-end devices.
+  /// The encode now runs in an isolate, so a 10s cadence is cheap and keeps
+  /// the worst-case progress loss small when the process is killed.
+  static const Duration _saveInterval = Duration(seconds: 10);
   static const Duration _loadingTimeout = Duration(seconds: 30);
+  static const int _prefetchLimit = 3;
+  static const int _prefetchCacheLimit = 6;
 
   bool get _isSwitchingQuality =>
       _qualitySwitchRequestId != null &&
@@ -322,12 +436,20 @@ class PlaybackController extends StateNotifier<PlaybackState> {
     unawaited(_audioEffectService.apply(config));
   }
 
-  void _savePlaybackState() {
+  void _savePlaybackState({bool force = false}) {
     if (!_rememberProgress) return;
     final song = state.currentSong;
     if (song == null) return;
-    final positionMs = state.position.inMilliseconds;
-    if (positionMs <= 0) return;
+    var positionMs = state.position.inMilliseconds;
+    // 已恢复但未真正起播：状态里的 position 只是 0（或早于存档的占位值），
+    // 用它落盘会把存档进度抹掉——「恢复后直接清后台」一次就丢一次进度。
+    if (_restoredPendingSongId == song.id && !state.isPlaying) {
+      positionMs = _restoredPendingPosition;
+    }
+    // 常规节拍要求有进度才写，避免刚起播时的 0 秒快照覆盖上一次进度；
+    // 但「开始播放 / 切歌 / 退到后台 / 退出」等强制点必须允许 0 秒，
+    // 否则用户在这 10 秒窗口内杀掉进程，下次启动连迷你播放器都没有。
+    if (!force && positionMs <= 0) return;
     final persistedSong = _stripTransientPlaybackData(song);
     final persistedQueue = state.queue
         .map(_stripTransientPlaybackData)
@@ -338,7 +460,23 @@ class PlaybackController extends StateNotifier<PlaybackState> {
       'queue': persistedQueue.map((s) => s.toJson()).toList(),
       'currentIndex': state.currentIndex,
       'currentQuality': state.currentQuality,
-    });
+    }, force);
+    debugPrint(
+      '[PlaybackMemory] save song=${song.id} pos=${positionMs}ms '
+      'queue=${persistedQueue.length} urgent=$force',
+    );
+  }
+
+  /// 外部（audio_service 的 onTaskRemoved 等）触发的立即落盘。
+  void flushPlaybackState() => _savePlaybackState(force: true);
+
+  /// 清除「一次性恢复进度」以及「恢复后未播放」的存档保护标记。
+  /// 用户主动换队列 / 插播 / 清空队列时调用，避免旧存档进度被误用。
+  void _clearPendingRestore() {
+    _pendingRestorePosition = null;
+    _pendingRestoreSongId = null;
+    _restoredPendingSongId = null;
+    _restoredPendingPosition = 0;
   }
 
   /// Online music URLs and their headers often contain short-lived tokens.
@@ -352,6 +490,22 @@ class PlaybackController extends StateNotifier<PlaybackState> {
   void _startSaveTimer() {
     _stopSaveTimer();
     _saveTimer = Timer.periodic(_saveInterval, (_) => _savePlaybackState());
+  }
+
+  /// 退到后台 / 息屏 / 从最近任务划掉时立即落盘。
+  /// 之前只有 30s 节拍与 pause()，用户在节拍之间退出就会丢掉整段进度，
+  /// 下次启动连「上次播放」都恢复不出来。
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    switch (state) {
+      case AppLifecycleState.inactive:
+      case AppLifecycleState.paused:
+      case AppLifecycleState.hidden:
+      case AppLifecycleState.detached:
+        _savePlaybackState(force: true);
+      case AppLifecycleState.resumed:
+        break;
+    }
   }
 
   void _stopSaveTimer() {
@@ -423,17 +577,29 @@ class PlaybackController extends StateNotifier<PlaybackState> {
   }) async {
     _loadingTimer?.cancel();
     _loadingTimer = null;
-    if (!autoPlay && !rememberProgress) return;
-    if (state.queue.isNotEmpty) return;
+    if (!autoPlay && !rememberProgress) {
+      debugPrint('[PlaybackMemory] restore skipped: disabled by settings');
+      return;
+    }
+    if (state.queue.isNotEmpty) {
+      debugPrint('[PlaybackMemory] restore skipped: queue already filled');
+      return;
+    }
 
     final data = onRestorePlaybackState?.call();
-    if (data == null) return;
+    if (data == null) {
+      debugPrint('[PlaybackMemory] restore skipped: no persisted state');
+      return;
+    }
 
     final songJson = data['song'] as Map<String, dynamic>?;
-    if (songJson == null) return;
+    if (songJson == null) {
+      debugPrint('[PlaybackMemory] restore skipped: no song in state');
+      return;
+    }
 
     final positionMs = data['positionMs'] as int? ?? 0;
-    final savedSong = Song.fromJson(songJson);
+    final Song savedSong = Song.fromJson(songJson);
 
     // 恢复完整队列
     List<Song> queue;
@@ -472,10 +638,18 @@ class PlaybackController extends StateNotifier<PlaybackState> {
     if (positionMs > 0) {
       _pendingRestorePosition = positionMs;
       _pendingRestoreSongId = restoredSong.id;
+      // 起播之前所有落盘都沿用这个进度，避免「恢复后未播放即退出」把
+      // 存档覆盖成 0 秒。
+      _restoredPendingSongId = restoredSong.id;
+      _restoredPendingPosition = positionMs;
     }
 
     // 标记首次播放需刷新 URL
     _needsUrlRefresh = true;
+    debugPrint(
+      '[PlaybackMemory] restored song=${restoredSong.id} '
+      'pos=${positionMs}ms queue=${queue.length}',
+    );
 
     // 清除已恢复的记忆，只保留待恢复位置（由 _pendingRestorePosition 携带）
     // 注意：不清除 SharedPrefs，让进度持续保留到用户实际播放时才清除
@@ -488,28 +662,37 @@ class PlaybackController extends StateNotifier<PlaybackState> {
   }
 
   Future<void> _restoreAndPlay(Song song) async {
-    // 用户实际开始播放时，清除已恢复的记忆（确保下次启动重新读取 SharedPrefs）
-    onClearPlaybackState?.call();
+    // 这里刻意**不**再清除持久化记录：清掉之后如果用户在 10s 节拍前
+    // 直接划掉后台，下次启动就什么都恢复不出来（迷你播放器消失）。
+    // 「只恢复一次」由 _pendingRestorePosition 这个一次性内存标记保证，
+    // 不需要依赖删除 SharedPreferences。
     if (_rememberProgress) {
       // 照搬 CeruMusic：仅消费 restoreLastSession 设置的一次性进度标记
-      // _pendingRestorePosition → 在 restoreLastSession 中设置，
-      // 由 onClearPlaybackState 清除 SharedPrefs，仅在首次播放时可用。
+      // _pendingRestorePosition → 在 restoreLastSession 中设置。
       // 不设回退读取 SharedPrefs 的路径，避免重新播放同源同首歌时误续进度。
-      if (_pendingRestorePosition != null && _pendingRestoreSongId == song.id) {
-        final savedPos = _pendingRestorePosition!;
-        _pendingRestorePosition = null;
-        _pendingRestoreSongId = null;
-        if (savedPos > 0) {
-          await _audioHandler.seek(Duration(milliseconds: savedPos));
+      final savedPos =
+          _pendingRestoreSongId == song.id ? _pendingRestorePosition : null;
+      if (savedPos != null && savedPos > 0) {
+        await _audioHandler.seek(Duration(milliseconds: savedPos));
+        // 同步 state.position：紧接着的强制落盘会以它为准，否则会把刚恢复
+        // 的进度以 0 秒写回去，下次启动就从头开始了。
+        if (mounted) {
+          state = state.copyWith(position: Duration(milliseconds: savedPos));
         }
-      } else {
-        // 照搬 CeruMusic（else 分支 pendingRestorePosition = 0）：
-        // 非恢复目标歌曲播放时立即清除待恢复进度，避免后续误用
-        _pendingRestorePosition = null;
-        _pendingRestoreSongId = null;
       }
+      // 无论是否命中恢复目标，一次性标记都到此为止（CeruMusic 的 else
+      // 分支同样是 pendingRestorePosition = 0）：之后按真实播放进度落盘。
+      _clearPendingRestore();
     }
     await _audioHandler.play();
+    if (_rememberProgress) {
+      // 播放真正开始 → 立即写一条快照并启动节拍。
+      // 之前把 _startSaveTimer() 挂在「state.isPlaying == true」上，
+      // 而 isPlaying 要等 playerStateStream 的 ready 事件才变 true，
+      // 结果首次播放经常根本没启动过保存节拍。
+      _savePlaybackState(force: true);
+      _startSaveTimer();
+    }
   }
 
   Future<void> _ensureMusicSourcesReady() async {
@@ -574,6 +757,60 @@ class PlaybackController extends StateNotifier<PlaybackState> {
     return candidates;
   }
 
+  void _clearPrefetchedUrls() {
+    _prefetchedUrls.clear();
+    _prefetching.clear();
+    _prefetchGeneration++;
+  }
+
+  List<PluginMusicUrlResult>? _takePrefetchedUrls(String songId) {
+    final entry = _prefetchedUrls.remove(songId);
+    if (entry == null || !entry.isFresh) return null;
+    return entry.candidates;
+  }
+
+  /// Resolve the next few remote tracks ahead of time. Remote URLs are
+  /// short-lived, so keep the cache tiny and expire it quickly.
+  Future<void> _prefetchFollowingUrls(
+    int currentIndex, {
+    required String quality,
+    required int requestId,
+  }) async {
+    if (state.queue.length < 2) return;
+    final generation = _prefetchGeneration;
+    final count = min(_prefetchLimit, state.queue.length - 1);
+    for (var offset = 1; offset <= count; offset++) {
+      if (_currentPlayRequestId != requestId ||
+          generation != _prefetchGeneration) {
+        return;
+      }
+      final song = state.queue[(currentIndex + offset) % state.queue.length];
+      final sourceId = song.source;
+      if (sourceId == null || sourceId == 'local') continue;
+      if (_hasPlayableUrl(song.sourceUrl)) continue;
+      if (_prefetchedUrls[song.id]?.isFresh ?? false) continue;
+      if (!_prefetching.add(song.id)) continue;
+      try {
+        final candidates = await _musicSourceManager
+            .getMusicUrlResultCandidates(song, quality: quality)
+            .timeout(const Duration(seconds: 4));
+        if (_currentPlayRequestId != requestId ||
+            generation != _prefetchGeneration) {
+          return;
+        }
+        if (candidates.isEmpty) continue;
+        if (_prefetchedUrls.length >= _prefetchCacheLimit) {
+          _prefetchedUrls.remove(_prefetchedUrls.keys.first);
+        }
+        _prefetchedUrls[song.id] = _PrefetchedUrl(candidates);
+      } catch (_) {
+        // Prefetch is best-effort; the normal play path still resolves URLs.
+      } finally {
+        _prefetching.remove(song.id);
+      }
+    }
+  }
+
   /// 换源后从原进度继续播放（如暂停期间 URL 过期，恢复时触发换源的场景），
   /// 避免重头播放。resumePosition 为 0 或已超过歌曲时长时跳过。
   Future<void> _resumeFromPosition(Duration resumePosition) async {
@@ -592,6 +829,7 @@ class PlaybackController extends StateNotifier<PlaybackState> {
   bool get hasQueue => state.queue.isNotEmpty;
 
   void _init() {
+    WidgetsBinding.instance.addObserver(this);
     _audioSessionSub = _audioHandler.audioSessionIdStream.listen((sessionId) {
       unawaited(_audioEffectService.setSessionId(sessionId));
     });
@@ -605,6 +843,13 @@ class PlaybackController extends StateNotifier<PlaybackState> {
         if (diff >= _positionThrottle) {
           _lastEmittedPosition = position;
           state = state.copyWith(position: position);
+          // Only tell low-frequency consumers (lyrics / WebView anchor) once
+          // per second. The WebView interpolates locally at 60fps.
+          final wallMs = DateTime.now().millisecondsSinceEpoch;
+          if (wallMs - _lastCoarsePositionWallMs >= 1000) {
+            _lastCoarsePositionWallMs = wallMs;
+            onCoarsePosition?.call(position);
+          }
         }
       }
     });
@@ -801,10 +1046,7 @@ class PlaybackController extends StateNotifier<PlaybackState> {
         !isLocal &&
             ((song.coverUrl == null || song.coverUrl!.isEmpty) ||
                 sourceId == 'kw')
-        ? _musicSourceManager.getPic(
-            song,
-            bypassCache: sourceId == 'kw',
-          )
+        ? _musicSourceManager.getPic(song, bypassCache: sourceId == 'kw')
         : null;
     final defaultQuality = isLocal
         ? _getQualityFromSong(song)
@@ -848,6 +1090,11 @@ class PlaybackController extends StateNotifier<PlaybackState> {
       Song currentSongToPlay = initialSong;
       String? urlToPlay = song.sourceUrl;
       var resolvedUrlCandidates = <PluginMusicUrlResult>[];
+      final prefetched = _takePrefetchedUrls(song.id);
+      if (prefetched != null && prefetched.isNotEmpty) {
+        resolvedUrlCandidates = prefetched;
+        urlToPlay = prefetched.first.url;
+      }
 
       if (isLocal && urlToPlay != null && urlToPlay.isNotEmpty) {
         try {
@@ -1209,8 +1456,21 @@ class PlaybackController extends StateNotifier<PlaybackState> {
           ),
         );
       }
+      if (_currentPlayRequestId == requestId) {
+        unawaited(
+          _prefetchFollowingUrls(
+            index,
+            quality: state.currentQuality,
+            requestId: requestId,
+          ),
+        );
+      }
       _settingQueue = false;
-      if (_rememberProgress && state.isPlaying) {
+      if (_rememberProgress) {
+        // 切歌完成即写一次：新队列/新曲目立刻可恢复，不等 10s 节拍。
+        _savePlaybackState(force: true);
+        // 不依赖 state.isPlaying（ready 事件可能尚未到达），直接启动节拍；
+        // _savePlaybackState 自身在没有当前歌曲时会空转。
         _startSaveTimer();
       }
       // 兜底（CeruMusic 风格）：若所有微任务事件处理完后 isLoading
@@ -1341,7 +1601,11 @@ class PlaybackController extends StateNotifier<PlaybackState> {
     await _audioHandler.play();
     // 遵循 CeruMusic：不乐观设 isPlaying=true。
     // 由 _playerStateSub 的 ready(playing=true) 或微任务兜底同步。
-    if (_rememberProgress) _startSaveTimer();
+    if (_rememberProgress) {
+      // 立即落一条最小快照：即使用户马上退出，下次启动也能恢复迷你播放器。
+      _savePlaybackState(force: true);
+      _startSaveTimer();
+    }
   }
 
   Future<void> pause() async {
@@ -1373,6 +1637,8 @@ class PlaybackController extends StateNotifier<PlaybackState> {
     // 用户主动拖拽进度条，清除 completed 标记
     _justCompleted = false;
     await _audioHandler.seek(position);
+    // 拖完进度就退出是很常见的操作，这里立刻持久化新位置。
+    _savePlaybackState(force: true);
   }
 
   Future<void> setSpeed(double speed) async {
@@ -1397,10 +1663,10 @@ class PlaybackController extends StateNotifier<PlaybackState> {
   /// 设置播放队列（照搬 CeruMusic replacePlaylist）
   Future<void> setQueue(List<Song> songs, {int startIndex = 0}) async {
     _cancelPendingAutoNext();
+    _clearPrefetchedUrls();
     if (songs.isEmpty) return;
     // 用户主动切换队列（搜索/歌单等），不应用待恢复进度
-    _pendingRestorePosition = null;
-    _pendingRestoreSongId = null;
+    _clearPendingRestore();
     onClearPlaybackState?.call();
     // 用户主动起播 → 解除 clearQueue() 设置的会话屏蔽，
     // 否则 playSongAt 里的 setAudioSource 会被忽略、根本播不出声音。
@@ -1433,8 +1699,7 @@ class PlaybackController extends StateNotifier<PlaybackState> {
     // 队列为空且无当前歌曲：从头开始播放这批歌曲。
     if (state.queue.isEmpty && state.currentSong == null) {
       _cancelPendingAutoNext();
-      _pendingRestorePosition = null;
-      _pendingRestoreSongId = null;
+      _clearPendingRestore();
       onClearPlaybackState?.call();
       await setQueue(songs);
       return;
@@ -1452,8 +1717,7 @@ class PlaybackController extends StateNotifier<PlaybackState> {
     if (songs.isEmpty) return;
     if (state.queue.isEmpty && state.currentSong == null) {
       _cancelPendingAutoNext();
-      _pendingRestorePosition = null;
-      _pendingRestoreSongId = null;
+      _clearPendingRestore();
       onClearPlaybackState?.call();
       await setQueue(songs);
       return;
@@ -1467,8 +1731,7 @@ class PlaybackController extends StateNotifier<PlaybackState> {
   /// 插入到队列首位并播放（照搬 CeruMusic addSongToFirst + playSong）
   Future<void> prependAndPlay(Song song) async {
     // 用户主动插播，不应用待恢复进度
-    _pendingRestorePosition = null;
-    _pendingRestoreSongId = null;
+    _clearPendingRestore();
     onClearPlaybackState?.call();
     // 用户主动起播 → 解除 clearQueue() 设置的会话屏蔽，
     // 否则紧随其后的 setAudioSource 会被忽略。
@@ -1536,6 +1799,7 @@ class PlaybackController extends StateNotifier<PlaybackState> {
   Future<void> clearQueue() async {
     // 1) 作废所有在途的加载 / 换源 / 音质切换请求
     _currentPlayRequestId++;
+    _clearPrefetchedUrls();
     _qualitySwitchRequestId = null;
     unawaited(_errorListenerSub?.cancel());
     _errorListenerSub = null;
@@ -1547,8 +1811,7 @@ class PlaybackController extends StateNotifier<PlaybackState> {
     _loadingTimer = null;
     _stallBaselinePosition = null;
     // 用户主动清空，不应用待恢复进度
-    _pendingRestorePosition = null;
-    _pendingRestoreSongId = null;
+    _clearPendingRestore();
 
     // 2) 复位状态（保存定时器随即短路，不再写盘），再清持久化，
     //避免保存定时器在两者之间把旧队列写回去。
@@ -1589,7 +1852,10 @@ class PlaybackController extends StateNotifier<PlaybackState> {
       if (result == null || result.url.isEmpty) {
         state = state.copyWith(isLoading: false);
         _finishQualitySwitch(requestId);
-        onMessage?.call(tr('无法获取该音质的播放链接，当前音质保持不变'), backgroundColor: Colors.red);
+        onMessage?.call(
+          tr('无法获取该音质的播放链接，当前音质保持不变'),
+          backgroundColor: Colors.red,
+        );
         return;
       }
 
@@ -1653,10 +1919,7 @@ class PlaybackController extends StateNotifier<PlaybackState> {
         forceCurrentSong: true,
       );
     } else {
-      state = state.copyWith(
-        currentSong: updatedSong,
-        forceCurrentSong: true,
-      );
+      state = state.copyWith(currentSong: updatedSong, forceCurrentSong: true);
     }
 
     // 同步更新通知栏/锁屏封面
@@ -1791,9 +2054,7 @@ class PlaybackController extends StateNotifier<PlaybackState> {
     if ((_autoNextCount >= limit || _autoNextCount >= 10) &&
         _autoNextCount > 2) {
       onMessage?.call(
-        tr(
-          '自动下一首失败：$_autoNextCount/${limit > 10 ? 10 : limit}次。原因：$reason',
-        ),
+        tr('自动下一首失败：$_autoNextCount/${limit > 10 ? 10 : limit}次。原因：$reason'),
         backgroundColor: Colors.red,
       );
       _autoNextCount = 0;
@@ -1937,7 +2198,9 @@ class PlaybackController extends StateNotifier<PlaybackState> {
             currentQuality: resolvedQuality,
             isLoading: false,
           );
-          onMessage?.call(tr('已自动降级到 ${_getQualityDisplayName(resolvedQuality)}'));
+          onMessage?.call(
+            tr('已自动降级到 ${_getQualityDisplayName(resolvedQuality)}'),
+          );
           return fallbackSong;
         } catch (e) {
           debugPrint(
@@ -2273,15 +2536,16 @@ class PlaybackController extends StateNotifier<PlaybackState> {
       sourceId,
     );
     final previous = state.availableQualities;
-    final unchanged = previous.length == qualities.length &&
+    final unchanged =
+        previous.length == qualities.length &&
         previous.asMap().entries.every((e) => e.value == qualities[e.key]);
     if (unchanged) return;
 
     final currentQuality = qualities.contains(state.currentQuality)
         ? state.currentQuality
         : qualities.isNotEmpty
-            ? qualities.last
-            : state.currentQuality;
+        ? qualities.last
+        : state.currentQuality;
     state = state.copyWith(
       availableQualities: qualities,
       currentQuality: currentQuality,
@@ -2290,6 +2554,9 @@ class PlaybackController extends StateNotifier<PlaybackState> {
 
   @override
   void dispose() {
+    // 释放前补一次落盘（热重启 / Provider 销毁时不丢进度）。
+    _savePlaybackState(force: true);
+    WidgetsBinding.instance.removeObserver(this);
     _audioSessionSub?.cancel();
     _loadingTimer?.cancel();
     _loadingTimer = null;

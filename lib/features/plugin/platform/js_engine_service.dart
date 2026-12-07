@@ -107,13 +107,8 @@ class JsEngineService {
     _runtime!.onMessage('pluginResult', _handlePluginResult);
 
     _initialized = true;
-    // CeruMusic 把微任务留在 worker 里跑；QuickJS 在 UI isolate，必须用一个
-    // 统一的节拍泵。若让每个 callPluginMethod 各自循环泵，并发调用会成倍
-    // 占用 UI 线程，这正是 Apple Music 分片生成时掉帧的主因。
-    _microtaskPump = Timer.periodic(const Duration(milliseconds: 8), (_) {
-      if (!isRuntimeHealthy || _pendingMethodResults.isEmpty) return;
-      _executePendingJob();
-    });
+    // QuickJS 微任务由 demand-driven pump 推进：只有存在待返回结果的方法
+    // 调用时才启动 8ms 节拍，空闲时不注册任何 Timer。
     _runtimeFaulted = false;
 
     print('[JsEngine] 初始化完成');
@@ -176,6 +171,19 @@ class JsEngineService {
 
   void executePendingJob() {
     _executePendingJob();
+  }
+
+  /// One-shot, demand-driven microtask pump. Idle engines register no Timer at
+  /// all; concurrent method calls share a single 8ms cadence.
+  void _scheduleMicrotaskPump() {
+    if (!isRuntimeHealthy || _pendingMethodResults.isEmpty) return;
+    if (_microtaskPump != null) return;
+    _microtaskPump = Timer(const Duration(milliseconds: 8), () {
+      _microtaskPump = null;
+      if (!isRuntimeHealthy || _pendingMethodResults.isEmpty) return;
+      _executePendingJob();
+      _scheduleMicrotaskPump();
+    });
   }
 
   Map<String, dynamic> _parseArgs(dynamic args) {
@@ -1658,8 +1666,10 @@ function __zlibRequest(action, data) {
       if (wrappedEvalResult.isError) {
         throw Exception(wrappedEvalResult.stringResult);
       }
-      // 同步 resolve 的情况需要立刻泵一次微任务，让 sendMessage 触发。
+      // 同步 resolve 的情况需要立刻泵一次微任务，让 sendMessage 触发；
+      // 异步 Promise 链则由按需泵继续推进。
       _executePendingJob();
+      _scheduleMicrotaskPump();
 
       final resolved = await completer.future.timeout(timeout);
       final value = resolved ?? '';

@@ -7,6 +7,7 @@ import 'package:go_router/go_router.dart';
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:palette_generator/palette_generator.dart';
 import '../../../core/l10n/l10n.dart';
+import '../../../core/performance/quality_budget.dart';
 import '../../../core/theme/app_colors.dart';
 import '../../../shared/widgets/share_preview_dialog.dart';
 import '../../../shared/widgets/music_cover_image.dart';
@@ -167,7 +168,9 @@ class _LyricPageState extends ConsumerState<LyricPage> {
     final controller = ref.read(playbackControllerProvider.notifier);
     final lyricState = ref.watch(lyricControllerProvider);
     final bgMode = ref.watch(fullScreenBackgroundModeProvider);
-    final bgAnimation = ref.watch(appearanceBgAnimationProvider);
+    final quality = ref.watch(qualitySettingsProvider);
+    final bgAnimation =
+        ref.watch(appearanceBgAnimationProvider) && !quality.backgroundStatic;
 
     final showTranslation = ref.watch(lyricShowTranslationProvider);
     final showRoman = ref.watch(lyricShowRomanProvider);
@@ -228,6 +231,7 @@ class _LyricPageState extends ConsumerState<LyricPage> {
                     coverUrl: song?.coverUrl,
                     mode: bgMode,
                     animate: bgAnimation,
+                    blurSigma: quality.blurSigma,
                   ),
                 ),
                 SafeArea(
@@ -285,25 +289,23 @@ class _LyricPageState extends ConsumerState<LyricPage> {
                                               maintainAnimation: true,
                                               child: Consumer(
                                                 builder: (context, ref, _) {
-                                                  final playback = ref.watch(
+                                                  final anchorMs = ref
+                                                      .watch(
+                                                        playbackPositionProvider,
+                                                      )
+                                                      .inMilliseconds;
+                                                  final isPlaying = ref.watch(
                                                     playbackControllerProvider
                                                         .select(
-                                                          (state) => (
-                                                            position:
-                                                                state.position,
-                                                            isPlaying:
-                                                                state.isPlaying,
-                                                          ),
+                                                          (state) =>
+                                                              state.isPlaying,
                                                         ),
                                                   );
                                                   return AmllLyricPlayer(
                                                     key: _amllKey,
                                                     lines: lyricState.lines,
-                                                    currentTimeMs: playback
-                                                        .position
-                                                        .inMilliseconds,
-                                                    isPlaying:
-                                                        playback.isPlaying,
+                                                    currentTimeMs: anchorMs,
+                                                    isPlaying: isPlaying,
                                                     fontFamily: watchFontFamily,
                                                     fontSizeRate: watchFontRate,
                                                     fontWeight: watchFontWeight,
@@ -337,34 +339,36 @@ class _LyricPageState extends ConsumerState<LyricPage> {
                                         IgnorePointer(
                                           ignoring: amllEnabled || _isLeaving,
                                           child: Visibility(
+                                            // AMLL 开启时不再挂载 Flutter 歌词
+                                            // 引擎：maintainState/animation/size
+                                            // 会让隐藏的列表继续按 1Hz 位置重建并
+                                            // 参与布局，等于两套引擎同时存在。
                                             visible: !amllEnabled,
-                                            maintainState: true,
-                                            maintainAnimation: true,
-                                            maintainSize: true,
+                                            maintainState: false,
+                                            maintainAnimation: false,
+                                            maintainSize: false,
                                             maintainInteractivity: false,
                                             child: TickerMode(
                                               enabled:
                                                   !amllEnabled && !_isLeaving,
                                               child: Consumer(
                                                 builder: (context, ref, _) {
-                                                  final playback = ref.watch(
+                                                  final anchorMs = ref
+                                                      .watch(
+                                                        playbackPositionProvider,
+                                                      )
+                                                      .inMilliseconds;
+                                                  final isPlaying = ref.watch(
                                                     playbackControllerProvider
                                                         .select(
-                                                          (state) => (
-                                                            position:
-                                                                state.position,
-                                                            isPlaying:
-                                                                state.isPlaying,
-                                                          ),
+                                                          (state) =>
+                                                              state.isPlaying,
                                                         ),
                                                   );
                                                   return LyricScrollView(
                                                     lines: lyricState.lines,
-                                                    currentTimeMs: playback
-                                                        .position
-                                                        .inMilliseconds,
-                                                    isPlaying:
-                                                        playback.isPlaying,
+                                                    currentTimeMs: anchorMs,
+                                                    isPlaying: isPlaying,
                                                     hasYrc: hasYrc,
                                                     activeColor: activeColor,
                                                     inactiveColor:
@@ -864,12 +868,14 @@ class _LyricBackgroundLayer extends StatefulWidget {
   final String? coverUrl;
   final FullScreenBackgroundMode mode;
   final bool animate;
+  final double blurSigma;
 
   const _LyricBackgroundLayer({
     required this.dominantColor,
     required this.coverUrl,
     required this.mode,
     required this.animate,
+    required this.blurSigma,
   });
 
   @override
@@ -925,7 +931,11 @@ class _LyricBackgroundLayerState extends State<_LyricBackgroundLayer>
     if (controller == null) return _buildLayer(context, 0);
     return AnimatedBuilder(
       animation: controller,
-      builder: (context, _) => _buildLayer(context, controller.value),
+      // Build the expensive full-screen layer once. Only a transform is
+      // applied per tick, so the blur/gradient raster cache stays valid.
+      child: _buildLayer(context, 0),
+      builder: (context, child) =>
+          Transform.scale(scale: 1.0 + controller.value * 0.018, child: child),
     );
   }
 
@@ -933,6 +943,25 @@ class _LyricBackgroundLayerState extends State<_LyricBackgroundLayer>
     final dominantColor = widget.dominantColor;
     final coverUrl = widget.coverUrl;
     final mode = widget.mode;
+    Widget coverLayer = MusicCoverImage(
+      url: coverUrl ?? '',
+      fit: BoxFit.cover,
+      width: double.infinity,
+      height: double.infinity,
+      cacheWidth: 512,
+      cacheHeight: 512,
+      filterQuality: FilterQuality.low,
+      errorWidget: const SizedBox(),
+    );
+    if (widget.blurSigma > 0) {
+      coverLayer = ImageFiltered(
+        imageFilter: ui.ImageFilter.blur(
+          sigmaX: widget.blurSigma,
+          sigmaY: widget.blurSigma,
+        ),
+        child: coverLayer,
+      );
+    }
     return Stack(
       children: [
         Container(color: const Color(0xFF09090B)),
@@ -968,46 +997,9 @@ class _LyricBackgroundLayerState extends State<_LyricBackgroundLayer>
             mode == FullScreenBackgroundMode.cover)
           Stack(
             children: [
-              Positioned.fill(
-                // 使用带内存缓存的 MusicCoverImage（与全屏播放页一致），
-                // 避免每次进入歌词页重复下载/解码封面导致首帧卡顿。
-                child: widget.animate
-                    ? Transform.scale(
-                        scale: 1.0 + animationValue * 0.018,
-                        child: ImageFiltered(
-                          imageFilter: ui.ImageFilter.blur(
-                            sigmaX: 40,
-                            sigmaY: 40,
-                          ),
-                          child: MusicCoverImage(
-                            url: coverUrl,
-                            fit: BoxFit.cover,
-                            width: double.infinity,
-                            height: double.infinity,
-                            cacheWidth: 512,
-                            cacheHeight: 512,
-                            filterQuality: FilterQuality.low,
-                            errorWidget: const SizedBox(),
-                          ),
-                        ),
-                      )
-                    : ImageFiltered(
-                        imageFilter: ui.ImageFilter.blur(
-                          sigmaX: 40,
-                          sigmaY: 40,
-                        ),
-                        child: MusicCoverImage(
-                          url: coverUrl,
-                          fit: BoxFit.cover,
-                          width: double.infinity,
-                          height: double.infinity,
-                          cacheWidth: 512,
-                          cacheHeight: 512,
-                          filterQuality: FilterQuality.low,
-                          errorWidget: const SizedBox(),
-                        ),
-                      ),
-              ),
+              // Static, cached layer: the enclosing AnimatedBuilder only
+              // applies a transform, so the blur is rasterized once.
+              Positioned.fill(child: RepaintBoundary(child: coverLayer)),
               Positioned.fill(
                 child: Container(color: Colors.black.withValues(alpha: 0.6)),
               ),

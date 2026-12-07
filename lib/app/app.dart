@@ -2,6 +2,9 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import '../core/l10n/app_locale.dart';
+import '../core/performance/quality_budget.dart';
+import '../shared/services/cover_cache_service.dart';
+import '../shared/widgets/music_cover_image.dart';
 import '../core/l10n/l10n.dart';
 import '../core/theme/app_theme.dart';
 import '../core/theme/theme_provider.dart';
@@ -14,6 +17,24 @@ import '../features/settings/application/plugin_providers.dart';
 import '../features/settings/application/settings_providers.dart';
 import '../features/settings/data/plugin_repository.dart';
 
+/// Applies the three image caches' budgets for the current quality tier.
+/// Called once at startup and again if the frame budget monitor degrades.
+void _applyImageBudgets(QualitySettings quality) {
+  PaintingBinding.instance.imageCache
+    ..maximumSize = quality.imageCacheMaxCount
+    ..maximumSizeBytes = quality.imageCacheMaxBytes;
+  CoverCacheService().configureBudget(
+    maxBytes: quality.coverCacheMaxBytes,
+    artworkSize: quality.artworkSize,
+    artworkQuality: quality.artworkQuality,
+  );
+  MusicCoverImage.configureCacheBudget(
+    maxBytes: quality.coverByteCacheMaxBytes,
+    defaultDecodeDimension: quality.defaultDecodeDimension,
+    maxDecodeDimension: quality.maxDecodeDimension,
+  );
+}
+
 class App extends ConsumerStatefulWidget {
   const App({super.key});
 
@@ -23,9 +44,19 @@ class App extends ConsumerStatefulWidget {
 
 class _AppState extends ConsumerState<App> {
   bool _hasCheckedUpdates = false;
+  bool _imageBudgetApplied = false;
 
   @override
   Widget build(BuildContext context) {
+    final quality = ref.watch(qualitySettingsProvider);
+    if (!_imageBudgetApplied) {
+      _imageBudgetApplied = true;
+      _applyImageBudgets(quality);
+    }
+    ref.listen<QualitySettings>(qualitySettingsProvider, (_, next) {
+      _applyImageBudgets(next);
+    });
+
     final themeMode = ref.watch(themeModeProvider);
     final appLocale = ref.watch(appLocaleProvider);
     // 同步全局语言,供非 widget 场景(如歌词控制器)使用

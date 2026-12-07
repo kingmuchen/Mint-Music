@@ -247,21 +247,44 @@ function setLyricLines(jsonStr, initialTime = 0) {
   }
 }
 
-// == Update playback position (ms) ==
+// == Playback clock ==
+// The clock lives inside the WebView: Flutter only pushes a low-frequency
+// anchor (seek / play-state / drift correction) instead of injecting time
+// through evaluateJavascript ~20 times per second.
 let _lastTime = -1
+let _anchorMs = 0
+let _anchorTick = 0
+let _clockPlaying = false
+
+function setAnchor(ms, isPlaying) {
+  _anchorMs = Number(ms) || 0
+  _anchorTick = performance.now()
+  if (isPlaying !== undefined) _clockPlaying = !!isPlaying
+  if (player && !player.scrollState?.isUserScrolling) {
+    player.setCurrentTime(_anchorMs)
+  }
+  _lastTime = _anchorMs
+}
+
 function setCurrentTime(ms) {
   if (!player) return
-  _lastTime = ms
+  const time = Number(ms) || 0
+  _lastTime = time
+  _anchorMs = time
+  _anchorTick = performance.now()
   if (player.scrollState?.isUserScrolling) {
-    pendingTimeAfterScroll = ms
+    pendingTimeAfterScroll = time
     return
   }
-  player.setCurrentTime(ms)
+  player.setCurrentTime(time)
 }
 
 // == Play / Pause ==
 function setPlaying(playing) {
   if (!player) return
+  _clockPlaying = !!playing
+  // Re-anchor on state change so the interpolated time does not jump.
+  _anchorTick = performance.now()
   if (playing) player.resume()
   else player.pause()
 }
@@ -331,6 +354,10 @@ function _startAnimationLoop() {
     const delta = now - _lastRafTime
     _lastRafTime = now
     if (player) {
+      // Interpolate locally at display refresh rate; no cross-platform IPC.
+      if (_clockPlaying && !player.scrollState?.isUserScrolling) {
+        player.setCurrentTime(_anchorMs + (now - _anchorTick))
+      }
       player.update(delta)
     }
     _rafId = requestAnimationFrame(tick)
@@ -345,10 +372,17 @@ function _stopAnimationLoop() {
   }
 }
 
+// Stop burning frames while the WebView is hidden. Flutter re-anchors on resume.
+document.addEventListener('visibilitychange', function () {
+  if (document.hidden) _stopAnimationLoop()
+  else if (_anchorMs >= 0 && !_rafId) _startAnimationLoop()
+})
+
 // == Expose public API ==
 window.AmllBridge = {
   init: initLyricPlayer,
   setLyricLines: setLyricLines,
+  setAnchor: setAnchor,
   setCurrentTime: setCurrentTime,
   setPlaying: setPlaying,
   setConfig: setConfig,

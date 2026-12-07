@@ -34,6 +34,7 @@ class MusicSourceManager {
   final Map<String, _CacheEntry<String?>> _coverCache = {};
   final Map<String, _CacheEntry<Map<String, List<Song>>>> _searchResultsCache =
       {};
+  final Map<String, String> _chartTitleCache = {};
 
   int _suggestRequestId = 0;
   int _searchRequestId = 0;
@@ -45,6 +46,69 @@ class MusicSourceManager {
   static const _maxConcurrentSources = 5;
   static const _perSourceTimeout = Duration(seconds: 4);
 
+  // Bounded in-memory cache sizes. Old plugin results are cheap individually
+  // but unbounded maps grow for the entire app session while browsing.
+  static const _maxHotPlaylistsEntries = 24;
+  static const _maxPlaylistDetailEntries = 120;
+  static const _maxSuggestionEntries = 120;
+  static const _maxSearchPageEntries = 120;
+  static const _maxCoverEntries = 300;
+  static const _maxSearchResultsEntries = 40;
+  static const _maxChartTitleEntries = 64;
+
+  /// Dart map literals are insertion ordered; removing and re-inserting a key
+  /// moves it to the MRU end, giving every cache below LRU behaviour.
+  T? _readLru<T>(Map<String, T> cache, String key) {
+    final value = cache[key];
+    if (value == null) return null;
+    cache.remove(key);
+    cache[key] = value;
+    return value;
+  }
+
+  void _writeLru<T>(
+    Map<String, T> cache,
+    String key,
+    T value,
+    int maxEntries,
+  ) {
+    cache.remove(key);
+    cache[key] = value;
+    while (cache.length > maxEntries) {
+      cache.remove(cache.keys.first);
+    }
+  }
+
+  _CacheEntry<T>? _cacheEntry<T>(
+    Map<String, _CacheEntry<T>> cache,
+    String key,
+  ) {
+    final entry = _readLru(cache, key);
+    if (entry == null) return null;
+    if (!entry.isValid) {
+      cache.remove(key);
+      return null;
+    }
+    return entry;
+  }
+
+  void _cacheWrite<T>(
+    Map<String, _CacheEntry<T>> cache,
+    String key,
+    T data,
+    Duration ttl, {
+    required int maxEntries,
+  }) {
+    final now = DateTime.now();
+    for (final cachedKey in cache.keys.toList()) {
+      final entry = cache[cachedKey];
+      if (entry == null || now.difference(entry.timestamp) >= entry.ttl) {
+        cache.remove(cachedKey);
+      }
+    }
+    _writeLru(cache, key, _CacheEntry<T>(data, ttl), maxEntries);
+  }
+
   void clearSearchCache() {
     _searchPageCache.clear();
     _coverCache.clear();
@@ -54,10 +118,12 @@ class MusicSourceManager {
   void clearAllCaches() {
     _hotPlaylistsCache.clear();
     _playlistDetailCache.clear();
+    _playlistCountRequests.clear();
     _searchSuggestionsCache.clear();
     _searchPageCache.clear();
     _coverCache.clear();
     _searchResultsCache.clear();
+    _chartTitleCache.clear();
   }
 
   static const Map<String, String> _sourceIdToName = {
@@ -758,8 +824,8 @@ class MusicSourceManager {
 
     final effectiveSourceId = _canonicalSourceId(sourceId);
     final cacheKey = '$effectiveSourceId:$query:$page:$limit';
-    final cached = _searchPageCache[cacheKey];
-    if (cached != null && cached.isValid) return cached.data;
+    final cached = _cacheEntry(_searchPageCache, cacheKey);
+    if (cached != null) return cached.data;
 
     // v2 Provider 优先（洛雪兼容环境自身的 search 实现，不依赖 LX 子插件）。
     final v2Results = await _searchViaV2(
@@ -769,7 +835,13 @@ class MusicSourceManager {
       limit: limit,
     );
     if (v2Results.isNotEmpty) {
-      _searchPageCache[cacheKey] = _CacheEntry(v2Results, _searchResultsTTL);
+      _cacheWrite(
+        _searchPageCache,
+        cacheKey,
+        v2Results,
+        _searchResultsTTL,
+        maxEntries: _maxSearchPageEntries,
+      );
       return v2Results;
     }
 
@@ -797,9 +869,12 @@ class MusicSourceManager {
                 effectiveSourceId,
               );
               if (results.isNotEmpty) {
-                _searchPageCache[cacheKey] = _CacheEntry(
+                _cacheWrite(
+                  _searchPageCache,
+                  cacheKey,
                   results,
                   _searchResultsTTL,
+                  maxEntries: _maxSearchPageEntries,
                 );
                 return results;
               }
@@ -826,9 +901,12 @@ class MusicSourceManager {
                 effectiveSourceId,
               );
               if (results.isNotEmpty) {
-                _searchPageCache[cacheKey] = _CacheEntry(
+                _cacheWrite(
+                  _searchPageCache,
+                  cacheKey,
                   results,
                   _searchResultsTTL,
+                  maxEntries: _maxSearchPageEntries,
                 );
                 return results;
               }
@@ -858,8 +936,8 @@ class MusicSourceManager {
     final ids =
         sourceIds ?? getSearchSupportedSources().map((s) => s.id).toList();
     final cacheKey = 'all:${ids.join(",")}:$query:$page:$limit';
-    final cached = _searchResultsCache[cacheKey];
-    if (cached != null && cached.isValid) {
+    final cached = _cacheEntry(_searchResultsCache, cacheKey);
+    if (cached != null) {
       print('[MusicSourceManager] 搜索结果缓存命中: $cacheKey');
       return cached.data;
     }
@@ -899,7 +977,13 @@ class MusicSourceManager {
       await Future.wait(futures);
     }
 
-    _searchResultsCache[cacheKey] = _CacheEntry(results, _searchResultsTTL);
+    _cacheWrite(
+      _searchResultsCache,
+      cacheKey,
+      results,
+      _searchResultsTTL,
+      maxEntries: _maxSearchResultsEntries,
+    );
     return results;
   }
 
@@ -910,8 +994,8 @@ class MusicSourceManager {
     if (query.isEmpty) return [];
 
     final cacheKey = '$sourceId:$query';
-    final cached = _searchSuggestionsCache[cacheKey];
-    if (cached != null && cached.isValid) {
+    final cached = _cacheEntry(_searchSuggestionsCache, cacheKey);
+    if (cached != null) {
       print('[MusicSourceManager] 搜索建议缓存命中: $cacheKey');
       return cached.data;
     }
@@ -926,8 +1010,13 @@ class MusicSourceManager {
     if (tips != null) {
       final suggestions = V2SongAdapter.parseStringList(tips);
       if (suggestions.isNotEmpty) {
-        _searchSuggestionsCache[cacheKey] =
-            _CacheEntry(suggestions, _searchResultsTTL);
+        _cacheWrite(
+          _searchSuggestionsCache,
+          cacheKey,
+          suggestions,
+          _searchResultsTTL,
+          maxEntries: _maxSuggestionEntries,
+        );
         return suggestions;
       }
     }
@@ -943,8 +1032,13 @@ class MusicSourceManager {
     if (suggestMap != null) {
       final suggestions = V2SongAdapter.parseStringList(suggestMap);
       if (suggestions.isNotEmpty) {
-        _searchSuggestionsCache[cacheKey] =
-            _CacheEntry(suggestions, _searchResultsTTL);
+        _cacheWrite(
+          _searchSuggestionsCache,
+          cacheKey,
+          suggestions,
+          _searchResultsTTL,
+          maxEntries: _maxSuggestionEntries,
+        );
         return suggestions;
       }
     }
@@ -956,9 +1050,12 @@ class MusicSourceManager {
       sourceId: sourceId,
       requestId: requestId,
     );
-    _searchSuggestionsCache[cacheKey] = _CacheEntry(
+    _cacheWrite(
+      _searchSuggestionsCache,
+      cacheKey,
       result,
       _searchSuggestionsTTL,
+      maxEntries: _maxSuggestionEntries,
     );
     return result;
   }
@@ -1850,10 +1947,9 @@ class MusicSourceManager {
     if (sourceId == null) return null;
 
     final cacheKey = '$sourceId:${song.id}';
-    final cached = _coverCache[cacheKey];
+    final cached = _cacheEntry(_coverCache, cacheKey);
     if (!bypassCache &&
         cached != null &&
-        cached.isValid &&
         (cached.data == null || !excludedUrls.contains(cached.data))) {
       return cached.data;
     }
@@ -1882,7 +1978,13 @@ class MusicSourceManager {
       }
     }
     if (v2Cover != null && v2Cover.isNotEmpty && !excludedUrls.contains(v2Cover)) {
-      _coverCache[cacheKey] = _CacheEntry(v2Cover, _searchResultsTTL);
+      _cacheWrite(
+        _coverCache,
+        cacheKey,
+        v2Cover,
+        _searchResultsTTL,
+        maxEntries: _maxCoverEntries,
+      );
       return v2Cover;
     }
 
@@ -1898,7 +2000,13 @@ class MusicSourceManager {
       if (artwork != null &&
           artwork.isNotEmpty &&
           !excludedUrls.contains(artwork)) {
-        _coverCache[cacheKey] = _CacheEntry(artwork, _searchResultsTTL);
+        _cacheWrite(
+          _coverCache,
+          cacheKey,
+          artwork,
+          _searchResultsTTL,
+          maxEntries: _maxCoverEntries,
+        );
         return artwork;
       }
     } catch (e) {
@@ -1922,7 +2030,13 @@ class MusicSourceManager {
         if (hires != null &&
             hires.isNotEmpty &&
             !excludedUrls.contains(hires)) {
-          _coverCache[cacheKey] = _CacheEntry(hires, _searchResultsTTL);
+          _cacheWrite(
+            _coverCache,
+            cacheKey,
+            hires,
+            _searchResultsTTL,
+            maxEntries: _maxCoverEntries,
+          );
           return hires;
         }
       } catch (e) {
@@ -1941,7 +2055,13 @@ class MusicSourceManager {
           if (result != null &&
               result.isNotEmpty &&
               !excludedUrls.contains(result)) {
-            _coverCache[cacheKey] = _CacheEntry(result, _searchResultsTTL);
+            _cacheWrite(
+              _coverCache,
+              cacheKey,
+              result,
+              _searchResultsTTL,
+              maxEntries: _maxCoverEntries,
+            );
             return result;
           }
         } catch (_) {}
@@ -1950,17 +2070,29 @@ class MusicSourceManager {
 
     // 最后退回歌曲自带的 coverUrl
     if (existing.isNotEmpty && !excludedUrls.contains(existing)) {
-      _coverCache[cacheKey] = _CacheEntry(existing, _searchResultsTTL);
+      _cacheWrite(
+        _coverCache,
+        cacheKey,
+        existing,
+        _searchResultsTTL,
+        maxEntries: _maxCoverEntries,
+      );
       return existing;
     }
 
-    _coverCache[cacheKey] = _CacheEntry(null, _searchResultsTTL);
+    _cacheWrite<String?>(
+      _coverCache,
+      cacheKey,
+      null,
+      _searchResultsTTL,
+      maxEntries: _maxCoverEntries,
+    );
     return null;
   }
 
   Future<List<Playlist>> getHotPlaylists({String sourceId = 'wy'}) async {
-    final cached = _hotPlaylistsCache[sourceId];
-    if (cached != null && cached.isValid) return cached.data;
+    final cached = _cacheEntry(_hotPlaylistsCache, sourceId);
+    if (cached != null) return cached.data;
 
     // CeruMusic: playlists.list with a 'hot' category ResourceRef + page cursor.
     final ref = <String, dynamic>{
@@ -1973,7 +2105,13 @@ class MusicSourceManager {
     if (map != null) {
       final playlists = V2SongAdapter.parsePlaylists(map, sourceId);
       if (playlists.isNotEmpty) {
-        _hotPlaylistsCache[sourceId] = _CacheEntry(playlists, _hotPlaylistsTTL);
+        _cacheWrite(
+          _hotPlaylistsCache,
+          sourceId,
+          playlists,
+          _hotPlaylistsTTL,
+          maxEntries: _maxHotPlaylistsEntries,
+        );
         return playlists;
       }
     }
@@ -2042,8 +2180,8 @@ class MusicSourceManager {
     String sourceId = 'wy',
     String? ownerId,
   }) async {
-    final cached = _playlistDetailCache[playlistId];
-    if (cached != null && cached.isValid) return cached.data;
+    final cached = _cacheEntry(_playlistDetailCache, playlistId);
+    if (cached != null) return cached.data;
 
     String actualSourceId = sourceId;
     // 歌单 id 形如 `<sourceId>_xxx`，第三方插件（如 bili）的 id 也要识别，
@@ -2096,7 +2234,13 @@ class MusicSourceManager {
           author: info['author']?.toString(),
           source: actualSourceId,
         );
-        _playlistDetailCache[playlistId] = _CacheEntry(result, _playlistDetailTTL);
+        _cacheWrite(
+          _playlistDetailCache,
+          playlistId,
+          result,
+          _playlistDetailTTL,
+          maxEntries: _maxPlaylistDetailEntries,
+        );
         return result;
       }
     }
@@ -2109,7 +2253,13 @@ class MusicSourceManager {
       sourceId: actualSourceId,
     );
     if (chart != null) {
-      _playlistDetailCache[playlistId] = _CacheEntry(chart, _playlistDetailTTL);
+      _cacheWrite(
+        _playlistDetailCache,
+        playlistId,
+        chart,
+        _playlistDetailTTL,
+        maxEntries: _maxPlaylistDetailEntries,
+      );
       return chart;
     }
     return null;
@@ -2126,7 +2276,11 @@ class MusicSourceManager {
     String sourceId = 'wy',
   }) {
     final key = '$sourceId|$playlistId';
-    return _playlistCountRequests.putIfAbsent(key, () async {
+    final pending = _playlistCountRequests[key];
+    if (pending != null) return pending;
+
+    late final Future<int?> tracked;
+    tracked = (() async {
       final rawId = playlistId.startsWith('${sourceId}_')
           ? playlistId.substring(sourceId.length + 1)
           : (playlistId.contains('_')
@@ -2150,7 +2304,13 @@ class MusicSourceManager {
       }
       final songs = V2SongAdapter.parseTrackItems(jsonEncode(map), sourceId);
       return songs.isEmpty ? null : songs.length;
+    })().whenComplete(() {
+      if (identical(_playlistCountRequests[key], tracked)) {
+        _playlistCountRequests.remove(key);
+      }
     });
+    _playlistCountRequests[key] = tracked;
+    return tracked;
   }
 
   Future<Playlist?> getLeaderboardDetail(
@@ -2196,11 +2356,9 @@ class MusicSourceManager {
   }
 
   /// 榜单 id → 榜单名。
-  final Map<String, String> _chartTitleCache = {};
-
   Future<String?> _chartTitle(String boardId, String sourceId) async {
     final key = '$sourceId|$boardId';
-    final cached = _chartTitleCache[key];
+    final cached = _readLru(_chartTitleCache, key);
     if (cached != null) return cached;
     final map = await _invokeV2ProviderMap(sourceId, 'charts.list', []);
     if (map == null) return null;
@@ -2208,7 +2366,12 @@ class MusicSourceManager {
       final rawId = board.id.startsWith('${sourceId}_')
           ? board.id.substring(sourceId.length + 1)
           : board.id;
-      _chartTitleCache['$sourceId|$rawId'] = board.name;
+      _writeLru(
+        _chartTitleCache,
+        '$sourceId|$rawId',
+        board.name,
+        _maxChartTitleEntries,
+      );
     }
     return _chartTitleCache[key];
   }

@@ -58,7 +58,14 @@ int _extractDominantColor(Uint8List rgbaBytes) {
 class CoverColorExtractor {
   static Future<CoverColorResult> extract(ImageProvider imageProvider) async {
     try {
-      final imageStream = imageProvider.resolve(const ImageConfiguration());
+      // Decoding a 3000² cover just to average its color copied tens of MB
+      // into an isolate on every song change. 64×64 is plenty for a color.
+      final sizedProvider = ResizeImage(
+        imageProvider,
+        width: 64,
+        height: 64,
+      );
+      final imageStream = sizedProvider.resolve(const ImageConfiguration());
       final completer = Completer<ui.Image>();
       late ImageStreamListener listener;
       listener = ImageStreamListener(

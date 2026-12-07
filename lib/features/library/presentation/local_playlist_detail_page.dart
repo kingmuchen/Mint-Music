@@ -1011,7 +1011,9 @@ class _LocalPlaylistDetailPageState
   /// 悬浮定位按钮：仅当当前播放的歌曲在本歌单中时显示，
   /// 点击将歌曲列表滚动到正在播放的那一首。
   Widget _buildLocateFab(ThemeColors colors) {
-    final currentSong = ref.watch(playbackControllerProvider).currentSong;
+    final currentSong = ref.watch(
+      playbackControllerProvider.select((s) => s.currentSong),
+    );
     if (currentSong == null) return const SizedBox.shrink();
     final index = _sortedSongs.indexWhere((s) => s.id == currentSong.id);
     if (index == -1) return const SizedBox.shrink();

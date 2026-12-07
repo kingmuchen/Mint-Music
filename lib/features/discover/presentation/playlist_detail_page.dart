@@ -160,7 +160,9 @@ class _PlaylistDetailPageState extends ConsumerState<PlaylistDetailPage> {
 
     // 提前计算当前播放歌曲在本歌单中的索引，用于定位按钮。
     // 在外层 Stack 中直接渲染 FAB，避免嵌套 Stack 裁剪导致按钮不可见。
-    final currentSong = ref.watch(playbackControllerProvider).currentSong;
+    final currentSong = ref.watch(
+      playbackControllerProvider.select((s) => s.currentSong),
+    );
     final int currentSongIndex = playlistAsync.maybeWhen(
       data: (playlist) => (playlist != null && currentSong != null)
           ? playlist.songs.indexWhere((s) => s.id == currentSong.id)

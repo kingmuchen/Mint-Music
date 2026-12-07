@@ -65,19 +65,31 @@ class MusicApiService {
     );
   }
 
-  Future<Response> get(String url, {Map<String, dynamic>? headers}) async {
-    return _retry(() => _dio.get(url, options: Options(headers: headers)));
+  Future<Response> get(
+    String url, {
+    Map<String, dynamic>? headers,
+    CancelToken? cancelToken,
+  }) async {
+    return _retry(
+      () => _dio.get(
+        url,
+        options: Options(headers: headers),
+        cancelToken: cancelToken,
+      ),
+    );
   }
 
   Future<String?> getPlainText(
     String url, {
     Map<String, dynamic>? headers,
+    CancelToken? cancelToken,
   }) async {
     try {
       final response = await _retry(
         () => _dio.get<String>(
           url,
           options: Options(headers: headers, responseType: ResponseType.plain),
+          cancelToken: cancelToken,
         ),
       );
       return response.data;
@@ -89,12 +101,14 @@ class MusicApiService {
   Future<Uint8List?> getBytes(
     String url, {
     Map<String, dynamic>? headers,
+    CancelToken? cancelToken,
   }) async {
     try {
       final response = await _retry(
         () => _dio.get<List<int>>(
           url,
           options: Options(headers: headers, responseType: ResponseType.bytes),
+          cancelToken: cancelToken,
         ),
       );
       final data = response.data;
@@ -110,13 +124,28 @@ class MusicApiService {
     Map<String, dynamic>? headers,
     dynamic data,
     Map<String, dynamic>? form,
+    CancelToken? cancelToken,
   }) async {
     final options = Options(headers: headers);
     if (form != null) {
       options.contentType = Headers.formUrlEncodedContentType;
-      return _retry(() => _dio.post(url, data: form, options: options));
+      return _retry(
+        () => _dio.post(
+          url,
+          data: form,
+          options: options,
+          cancelToken: cancelToken,
+        ),
+      );
     }
-    return _retry(() => _dio.post(url, data: data, options: options));
+    return _retry(
+      () => _dio.post(
+        url,
+        data: data,
+        options: options,
+        cancelToken: cancelToken,
+      ),
+    );
   }
 
   void dispose() {

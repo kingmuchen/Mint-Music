@@ -17,6 +17,11 @@ class Song {
   final int? channels;
   final int? year;
   final int? mediaStoreId;
+
+  /// 本地歌曲加入媒体库的时间（MediaStore DATE_ADDED，毫秒）。
+  /// 用于本地音乐页按「添加日期」排序；在线歌曲为 null。
+  final int? dateAdded;
+
   final String? hash;
   final Map<String, dynamic>? lx;
   final Map<String, String>? sourceHeaders;
@@ -45,6 +50,7 @@ class Song {
     this.channels,
     this.year,
     this.mediaStoreId,
+    this.dateAdded,
     this.hash,
     this.lx,
     this.sourceHeaders,
@@ -80,6 +86,7 @@ class Song {
     int? channels,
     int? year,
     int? mediaStoreId,
+    int? dateAdded,
     String? hash,
     Map<String, dynamic>? lx,
     Map<String, String>? sourceHeaders,
@@ -108,6 +115,7 @@ class Song {
       channels: channels ?? this.channels,
       year: year ?? this.year,
       mediaStoreId: mediaStoreId ?? this.mediaStoreId,
+      dateAdded: dateAdded ?? this.dateAdded,
       hash: hash ?? this.hash,
       lx: lx ?? this.lx,
       sourceHeaders: clearSourceHeaders
@@ -174,6 +182,7 @@ class Song {
       'channels': channels,
       'year': year,
       'mediaStoreId': mediaStoreId,
+      'dateAdded': dateAdded,
       'hash': hash,
       'lx': _sanitizeLx(lx),
       'sourceHeaders': sourceHeaders,
@@ -202,6 +211,8 @@ class Song {
       channels: json['channels'],
       year: json['year'],
       mediaStoreId: json['mediaStoreId'],
+      // 旧索引没有该字段；避免老数据反序列化失败。
+      dateAdded: json['dateAdded'] is int ? json['dateAdded'] as int : null,
       hash: json['hash'],
       lx: json['lx'] is Map ? Map<String, dynamic>.from(json['lx']) : null,
       sourceHeaders: json['sourceHeaders'] is Map

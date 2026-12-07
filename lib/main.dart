@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'app/app.dart';
+import 'core/performance/quality_budget.dart';
 import 'core/services/audio_service_init.dart';
 import 'features/settings/application/plugin_providers.dart';
 import 'features/settings/application/settings_providers.dart';
@@ -12,12 +13,8 @@ import 'features/player/presentation/widgets/amll_lyric_player.dart';
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
 
-  // A large unbounded decoded-image cache causes memory pressure and GC jank
-  // after browsing many playlists on lower-end devices. Cover widgets keep
-  // their own small byte cache, so a bounded framework cache is sufficient.
-  PaintingBinding.instance.imageCache.maximumSize = 120;
-  PaintingBinding.instance.imageCache.maximumSizeBytes = 48 << 20;
-
+  // Image cache budgets are applied by App.build() from QualitySettings so
+  // they can be re-applied when the frame budget monitor degrades the tier.
   HttpOverrides.global = _NeteaseImageHttpOverrides();
 
   print('>>> main: 开始初始化音频服务...');
@@ -51,13 +48,17 @@ void main() async {
   // only prepares the cached AMLL document; no WebView or audio resource is
   // created until the lyric route is actually shown.
   if (container.read(routePreloadEnabledProvider)) {
+    // Only prebuild the small HTML document. The font base64 (≈2.3MB after
+    // the WOFF2 conversion) is loaded lazily when the lyric page is opened.
     unawaited(AmllLyricPlayerState.prewarm());
-    // 预热字体缓存：在后台完成 base64 编码，避免首次打开歌词页时阻塞 UI
-    unawaited(AmllLyricPlayerState.prewarmFonts('lyricfont'));
   }
 
   print('>>> main: 启动应用...');
   runApp(UncontrolledProviderScope(container: container, child: const App()));
+
+  // One-way visual budget degradation on sustained frame drops. AMLL lyrics
+  // are deliberately outside this budget and stay enabled.
+  container.read(frameBudgetMonitorProvider).start();
 
   // 预热插件列表：首次进入「设置 → 插件管理」时才读列表会先渲染一圈加载动画，
   // 数据到达后整页再重建一次，表现为「点一下卡一下」。这里在首帧之后（错开启动

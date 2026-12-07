@@ -2,12 +2,20 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:dio/dio.dart';
 import 'package:file_picker/file_picker.dart';
+import 'package:flutter/foundation.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../../plugin/data/v2/plugin_artifact_reader.dart';
 import '../../plugin/data/v3/v3_artifact_reader.dart';
 import '../domain/models/plugin_info.dart';
 import 'ceru_market.dart';
+
+/// 顶层函数供 `compute` 使用（实例方法里的闭包会带上 PluginRepository/Dio）。
+List<dynamic> _decodePluginListJson(String raw) =>
+    jsonDecode(raw) as List<dynamic>;
+
+String _encodePluginListJson(List<Map<String, dynamic>> plugins) =>
+    jsonEncode(plugins);
 
 class PluginRepository {
   static const _key = 'installed_plugins';
@@ -17,7 +25,7 @@ class PluginRepository {
     final prefs = await SharedPreferences.getInstance();
     final data = prefs.getString(_key);
     if (data == null) return [];
-    final list = jsonDecode(data) as List<dynamic>;
+    final list = await compute(_decodePluginListJson, data);
     return list
         .map((e) => PluginInfo.fromJson(e as Map<String, dynamic>))
         .toList();
@@ -25,7 +33,8 @@ class PluginRepository {
 
   Future<void> savePlugins(List<PluginInfo> plugins) async {
     final prefs = await SharedPreferences.getInstance();
-    final data = jsonEncode(plugins.map((p) => p.toJson()).toList());
+    final pluginMaps = plugins.map((p) => p.toJson()).toList();
+    final data = await compute(_encodePluginListJson, pluginMaps);
     await prefs.setString(_key, data);
   }
 

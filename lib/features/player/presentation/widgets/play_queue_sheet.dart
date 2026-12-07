@@ -49,7 +49,8 @@ class _PlayQueueSheetContent extends ConsumerStatefulWidget {
       _PlayQueueSheetContentState();
 }
 
-class _PlayQueueSheetContentState extends ConsumerState<_PlayQueueSheetContent> {
+class _PlayQueueSheetContentState
+    extends ConsumerState<_PlayQueueSheetContent> {
   final ScrollController _listScrollController = ScrollController();
 
   @override
@@ -79,9 +80,12 @@ class _PlayQueueSheetContentState extends ConsumerState<_PlayQueueSheetContent> 
   Widget build(BuildContext context) {
     // 队列是「活」的：直接 watch provider，删除某首后就地刷新列表，
     // 不需要关闭弹层再重新打开。
-    final playbackState = ref.watch(playbackControllerProvider);
-    final queue = playbackState.queue;
-    final currentIndex = playbackState.currentIndex;
+    // Narrow subscriptions: watching the whole state rebuilt this list on
+    // every 200ms position tick. Only queue/index changes matter here.
+    final queue = ref.watch(playbackControllerProvider.select((s) => s.queue));
+    final currentIndex = ref.watch(
+      playbackControllerProvider.select((s) => s.currentIndex),
+    );
     return Container(
       decoration: BoxDecoration(
         color: AppColors.surface,
@@ -167,7 +171,11 @@ class _PlayQueueSheetContentState extends ConsumerState<_PlayQueueSheetContent> 
                                   SizedBox(
                                     width: 18,
                                     child: isCurrent
-                                        ? Icon(Icons.play_arrow, size: 14, color: AppColors.primary)
+                                        ? Icon(
+                                            Icons.play_arrow,
+                                            size: 14,
+                                            color: AppColors.primary,
+                                          )
                                         : Padding(
                                             padding: EdgeInsets.only(left: 2),
                                             child: Text(

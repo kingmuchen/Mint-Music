@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../../core/l10n/l10n.dart';
+import '../../../core/performance/quality_budget.dart';
 import '../../../core/utils/responsive_layout.dart';
 import '../../../shared/widgets/music_cover_image.dart';
 import '../application/playback_controller.dart';
@@ -104,8 +105,11 @@ class _FullPlayerPageState extends ConsumerState<FullPlayerPage> {
       playbackControllerProvider.select((s) => s.isPlaying),
     );
     final bgMode = ref.watch(fullScreenBackgroundModeProvider);
-    final bgAnimation = ref.watch(appearanceBgAnimationProvider);
-    final audioVisualizer = ref.watch(audioVisualizerEnabledProvider);
+    final quality = ref.watch(qualitySettingsProvider);
+    final bgAnimation =
+        ref.watch(appearanceBgAnimationProvider) && !quality.backgroundStatic;
+    final audioVisualizer =
+        ref.watch(audioVisualizerEnabledProvider) && quality.visualizerEnabled;
     final coverColorAsync = ref.watch(currentCoverColorProvider);
 
     final Color? dominantColor = coverColorAsync.whenOrNull(
@@ -139,12 +143,11 @@ class _FullPlayerPageState extends ConsumerState<FullPlayerPage> {
                 bottom: 148,
                 child: _AudioVisualizer(),
               ),
+            // A translucent ColoredBox blends directly; Opacity(0.02) forced
+            // a full-screen saveLayer for an almost invisible effect.
             Positioned.fill(
               child: IgnorePointer(
-                child: Opacity(
-                  opacity: 0.02,
-                  child: Container(color: Colors.white),
-                ),
+                child: ColoredBox(color: const Color(0x05FFFFFF)),
               ),
             ),
             SafeArea(
@@ -620,9 +623,9 @@ class _PlayerCoverPage extends ConsumerWidget {
       return MusicCoverImage(
         url: song.coverUrl,
         fit: BoxFit.cover,
-        cacheWidth: 1536,
-        cacheHeight: 1536,
-        filterQuality: FilterQuality.high,
+        cacheWidth: 768,
+        cacheHeight: 768,
+        filterQuality: FilterQuality.medium,
         errorWidget: _fallbackCover(song),
       );
     }
@@ -632,9 +635,9 @@ class _PlayerCoverPage extends ConsumerWidget {
         songId: song.id,
         mediaStoreId: song.mediaStoreId,
         fit: BoxFit.cover,
-        cacheWidth: 1536,
-        cacheHeight: 1536,
-        filterQuality: FilterQuality.high,
+        cacheWidth: 768,
+        cacheHeight: 768,
+        filterQuality: FilterQuality.medium,
         errorWidget: _fallbackCover(song),
       );
     }
@@ -677,9 +680,9 @@ class _PlayerLyricsPage extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final lyricState = ref.watch(lyricControllerProvider);
-    final position = ref.watch(
-      playbackControllerProvider.select((s) => s.position),
-    );
+    // 1Hz anchor only: the AMLL WebView interpolates at display refresh rate.
+    final position = ref.watch(playbackPositionProvider);
+    final quality = ref.watch(qualitySettingsProvider);
     final isPlaying = ref.watch(
       playbackControllerProvider.select((s) => s.isPlaying),
     );
@@ -743,8 +746,8 @@ class _PlayerLyricsPage extends ConsumerWidget {
         return Stack(
           children: [
             // Keep the native AMLL WebView mounted in a stable platform-view
-            // slot. Switching only the Flutter lyric layer prevents the first
-            // WebView detach/attach from flashing after a cold app start.
+            // slot across route transitions (hideWebView freezes it instead of
+            // detaching it), which avoids the cold-start attach flash.
             RepaintBoundary(
               child: TickerMode(
                 enabled: !hideWebView,
@@ -775,41 +778,45 @@ class _PlayerLyricsPage extends ConsumerWidget {
                 ),
               ),
             ),
-            IgnorePointer(
-              ignoring: amll,
-              child: Visibility(
-                visible: !amll,
-                maintainState: true,
-                maintainAnimation: true,
-                maintainSize: true,
-                maintainInteractivity: false,
-                child: LyricScrollView(
-                  lines: lyricState.lines,
-                  currentTimeMs: position.inMilliseconds,
-                  isPlaying: isPlaying,
-                  hasYrc: hasYrc,
-                  activeColor: activeColor,
-                  inactiveColor: inactiveColor,
-                  mainFontSize: baseFontSize,
-                  transFontSize: transFontSize,
-                  romanFontSize: romanFontSize,
-                  fontSizeRate: watchFontRate,
-                  showTranslation: showTranslation,
-                  showRoman: showRoman,
-                  enableBlur: enableBlur,
-                  enableScale: enableScale,
-                  enableJumpLyric: enableJumpLyric,
-                  centerAlign: lyricCenterAlign,
-                  fontFamily: watchFontFamily,
-                  fontWeight: watchFontWeight,
-                  onSeek: (startTimeMs) {
-                    ref
-                        .read(playbackControllerProvider.notifier)
-                        .seek(Duration(milliseconds: startTimeMs));
-                  },
+            // Only one lyric engine runs at a time. With AMLL enabled (the
+            // default) the Flutter ticker/painter is not mounted at all;
+            // otherwise it would keep animating underneath the WebView.
+            if (!amll)
+              IgnorePointer(
+                ignoring: false,
+                child: Visibility(
+                  visible: true,
+                  maintainState: true,
+                  maintainAnimation: false,
+                  maintainSize: false,
+                  maintainInteractivity: false,
+                  child: LyricScrollView(
+                    lines: lyricState.lines,
+                    currentTimeMs: position.inMilliseconds,
+                    isPlaying: isPlaying,
+                    hasYrc: hasYrc,
+                    activeColor: activeColor,
+                    inactiveColor: inactiveColor,
+                    mainFontSize: baseFontSize,
+                    transFontSize: transFontSize,
+                    romanFontSize: romanFontSize,
+                    fontSizeRate: watchFontRate,
+                    showTranslation: showTranslation,
+                    showRoman: showRoman,
+                    enableBlur: enableBlur && quality.lyricLineBlur,
+                    enableScale: enableScale,
+                    enableJumpLyric: enableJumpLyric,
+                    centerAlign: lyricCenterAlign,
+                    fontFamily: watchFontFamily,
+                    fontWeight: watchFontWeight,
+                    onSeek: (startTimeMs) {
+                      ref
+                          .read(playbackControllerProvider.notifier)
+                          .seek(Duration(milliseconds: startTimeMs));
+                    },
+                  ),
                 ),
               ),
-            ),
             if (placeholder != null)
               Center(
                 child: Text(
@@ -1124,7 +1131,11 @@ class _BackgroundLayerState extends State<_BackgroundLayer>
     if (controller == null) return _buildLayer(context, 0);
     return AnimatedBuilder(
       animation: controller,
-      builder: (context, _) => _buildLayer(context, controller.value),
+      // Build the full-screen layer once; only a transform runs per frame so
+      // gradients/images keep their raster cache on low-end GPUs.
+      child: _buildLayer(context, 0),
+      builder: (context, child) =>
+          Transform.scale(scale: 1.0 + controller.value * 0.018, child: child),
     );
   }
 
@@ -1167,28 +1178,15 @@ class _BackgroundLayerState extends State<_BackgroundLayer>
           Stack(
             children: [
               Positioned.fill(
-                child: widget.animate
-                    ? Transform.scale(
-                        scale: 1.0 + animationValue * 0.018,
-                        child: MusicCoverImage(
-                          url: widget.coverUrl,
-                          fit: BoxFit.cover,
-                          width: double.infinity,
-                          height: double.infinity,
-                          cacheWidth: 512,
-                          cacheHeight: 512,
-                          filterQuality: FilterQuality.low,
-                        ),
-                      )
-                    : MusicCoverImage(
-                        url: widget.coverUrl,
-                        fit: BoxFit.cover,
-                        width: double.infinity,
-                        height: double.infinity,
-                        cacheWidth: 512,
-                        cacheHeight: 512,
-                        filterQuality: FilterQuality.low,
-                      ),
+                child: MusicCoverImage(
+                  url: widget.coverUrl,
+                  fit: BoxFit.cover,
+                  width: double.infinity,
+                  height: double.infinity,
+                  cacheWidth: 512,
+                  cacheHeight: 512,
+                  filterQuality: FilterQuality.low,
+                ),
               ),
               Positioned.fill(
                 child: Container(
@@ -1253,14 +1251,15 @@ class _AudioVisualizer extends ConsumerWidget {
     final isPlaying = ref.watch(
       playbackControllerProvider.select((state) => state.isPlaying),
     );
+    final barCount = ref.watch(qualitySettingsProvider).spectrumBars;
     return StreamBuilder<List<double>>(
       stream: audioEffectService.visualizerStream,
       builder: (context, snapshot) {
         final values = snapshot.data ?? const <double>[];
-        final bars = List<double>.generate(24, (index) {
+        final bars = List<double>.generate(barCount, (index) {
           if (!isPlaying) return 0.08;
           if (values.isEmpty) return 0.18 + (index % 5) * 0.05;
-          final sourceIndex = (index * values.length / 24).floor();
+          final sourceIndex = (index * values.length / barCount).floor();
           return values[sourceIndex.clamp(0, values.length - 1).toInt()];
         });
         return SizedBox(
@@ -1270,8 +1269,9 @@ class _AudioVisualizer extends ConsumerWidget {
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: bars
                 .map(
-                  (value) => AnimatedContainer(
-                    duration: const Duration(milliseconds: 100),
+                  // Plain containers: 24-80 concurrent implicit animations
+                  // were a raster/layout hotspot on low-end devices.
+                  (value) => Container(
                     width: 3,
                     height: 6 + value.clamp(0.0, 1.0).toDouble() * 32,
                     decoration: BoxDecoration(

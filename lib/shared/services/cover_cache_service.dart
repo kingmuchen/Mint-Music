@@ -19,8 +19,27 @@ class CoverCacheService {
 
   /// 内存 LRU 缓存：songId → 封面字节数据
   static final LinkedHashMap<String, Uint8List> _memCache = LinkedHashMap();
-  static const int _maxMemBytes = 32 * 1024 * 1024; // 32MB
+  static int _maxMemBytes = 32 * 1024 * 1024; // overridden by QualitySettings
   static int _memBytes = 0;
+  static int _artworkSize = 512;
+  static int _artworkQuality = 90;
+
+  /// Apply the current quality tier's artwork budget. Called from App.build.
+  void configureBudget({
+    required int maxBytes,
+    required int artworkSize,
+    required int artworkQuality,
+  }) {
+    _maxMemBytes = maxBytes;
+    _artworkSize = artworkSize;
+    _artworkQuality = artworkQuality;
+    // Shrink immediately when degrading; otherwise old entries would keep
+    // occupying the old (larger) budget until evicted by later writes.
+    while (_memBytes > _maxMemBytes && _memCache.isNotEmpty) {
+      final oldest = _memCache.remove(_memCache.keys.first);
+      if (oldest != null) _memBytes -= oldest.length;
+    }
+  }
 
   /// 磁盘缓存目录（懒初始化）
   Directory? _cacheDir;
@@ -116,8 +135,8 @@ class CoverCacheService {
       final bytes = await _audioQuery.queryArtwork(
         mediaStoreId,
         ArtworkType.AUDIO,
-        quality: 100,
-        size: 1024,
+        quality: _artworkQuality,
+        size: _artworkSize,
       );
 
       if (bytes != null && bytes.isNotEmpty) {

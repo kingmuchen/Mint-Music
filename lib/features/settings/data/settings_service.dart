@@ -202,7 +202,7 @@ class SettingsService {
   bool getLyricShowRoman() => _prefs.getBool('lyric_show_roman') ?? false;
   Future<void> setLyricShowRoman(bool v) =>
       _prefs.setBool('lyric_show_roman', v);
-  bool getLyricEnableBlur() => _prefs.getBool('lyric_enable_blur') ?? true;
+  bool getLyricEnableBlur() => _prefs.getBool('lyric_enable_blur') ?? false;
   Future<void> setLyricEnableBlur(bool v) =>
       _prefs.setBool('lyric_enable_blur', v);
   bool getLyricEnableScale() => _prefs.getBool('lyric_enable_scale') ?? true;
@@ -274,7 +274,8 @@ class SettingsService {
   Future<void> setAppLocale(String v) => _prefs.setString('app_locale', v);
 
   // -- lyric language mode ('follow' 跟随界面 | 'zh-CN' | 'zh-TW') --
-  String getLyricLocaleMode() => _prefs.getString('lyric_locale_mode') ?? 'follow';
+  String getLyricLocaleMode() =>
+      _prefs.getString('lyric_locale_mode') ?? 'follow';
   Future<void> setLyricLocaleMode(String v) =>
       _prefs.setString('lyric_locale_mode', v);
 

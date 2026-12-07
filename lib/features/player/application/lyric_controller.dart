@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:isolate';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -16,6 +17,12 @@ import '../domain/services/lyric_cache_service.dart';
 import '../../plugin/application/music_source_manager.dart';
 import '../../plugin/application/plugin_providers.dart';
 import 'playback_controller.dart';
+
+/// Full-word lyric parsing scans every timestamp/tag; run it in a worker so
+/// switching songs never blocks the UI isolate's frame pipeline.
+Future<List<LyricLine>> _parseLyricsOffUi(String text) {
+  return Isolate.run(() => parseLyricAuto(text));
+}
 
 class LyricState {
   final List<LyricLine> lines;
@@ -322,7 +329,7 @@ class LyricController extends StateNotifier<LyricState> {
       //    避免旧实现为了一个 bool 判定就完整 parseLyricAuto 一遍。
       List<LyricLine>? parsedCrlyric;
       if (crlyric != null && crlyric.isNotEmpty) {
-        parsedCrlyric = parseLyricAuto(crlyric);
+        parsedCrlyric = await _parseLyricsOffUi(crlyric);
       }
 
       // 3. TTML 分支 — TTML 有逐字，或在线没有逐字时用 TTML 作为基础。
@@ -370,7 +377,7 @@ class LyricController extends StateNotifier<LyricState> {
       //    crlyric 已在上面解析过，直接复用；lrc 最多解析一次。
       List<LyricLine> parsedLines = parsedCrlyric ?? const [];
       if (lrc != null && lrc.isNotEmpty && lrc != crlyric) {
-        final parsedLrc = parseLyricAuto(lrc);
+        final parsedLrc = await _parseLyricsOffUi(lrc);
         if (parsedLines.isEmpty) {
           parsedLines = parsedLrc;
         } else if (!parsedLines.any((l) => l.isYrc) &&

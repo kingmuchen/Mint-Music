@@ -32,12 +32,21 @@ class _LocalPageState extends ConsumerState<LocalPage> {
   final _searchController = TextEditingController();
   final _scrollController = ScrollController();
 
+  /// 分类按钮的 GlobalKey，用于把弹出卡片锚定到按钮上。
+  final _classifyButtonKey = GlobalKey();
+
+  /// 排序按钮的 GlobalKey，用于把排序卡片锚定到按钮上。
+  final _sortButtonKey = GlobalKey();
+
   /// 批量选择控制器（长按歌曲进入多选模式）。
   final _selection = SongSelectionController();
 
   @override
   void initState() {
     super.initState();
+    // 每次进入本地音乐页都回到默认「全部」视图（与 MusicFree 行为一致）。
+    ref.read(localViewModeProvider.notifier).state = LocalViewMode.all;
+    ref.read(localSelectedGroupKeyProvider.notifier).state = null;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _checkPermissionAndScan();
     });
@@ -104,7 +113,7 @@ class _LocalPageState extends ConsumerState<LocalPage> {
     final currentSong = playbackState.currentSong;
     if (currentSong == null) return;
 
-    final songs = ref.read(filteredLocalSongsProvider);
+    final songs = ref.read(localDisplaySongsProvider);
     final index = songs.indexWhere((s) => s.id == currentSong.id);
     if (index == -1) return;
 
@@ -121,12 +130,28 @@ class _LocalPageState extends ConsumerState<LocalPage> {
   @override
   Widget build(BuildContext context) {
     final colors = ref.watch(themeColorsProvider);
-    final songs = ref.watch(filteredLocalSongsProvider);
+    final songs = ref.watch(localDisplaySongsProvider);
     final songsAsync = ref.watch(localMusicNotifierProvider);
     final scanProgress = ref.watch(scanProgressProvider);
+    final viewMode = ref.watch(localViewModeProvider);
+    final selectedGroupKey = ref.watch(localSelectedGroupKeyProvider);
+    final groups = ref.watch(localGroupsProvider);
+
+    // 分类概览：选中了分类但尚未下钻到某个分组时展示分组卡片列表。
+    // 分组若已不存在（例如歌曲被删除），也退回概览，避免停留在无返回按钮的空页。
+    String? groupTitle;
+    if (selectedGroupKey != null) {
+      for (final group in groups) {
+        if (group.key == selectedGroupKey) {
+          groupTitle = group.name;
+          break;
+        }
+      }
+    }
+    final isGroupOverview = viewMode != LocalViewMode.all && groupTitle == null;
 
     // 在 build 中直接计算按钮可见性，避免滚动事件初值问题导致按钮永远不显示。
-    // 仅当正在播放本地歌曲且该歌曲在当前筛选列表中时显示。
+    // 仅当正在播放本地歌曲且该歌曲在当前展示列表中时显示。
     final currentSong = ref.watch(playbackControllerProvider.select((s) => s.currentSong));
     final showLocateBtn = currentSong != null &&
         currentSong.source == 'local' &&
@@ -152,7 +177,7 @@ class _LocalPageState extends ConsumerState<LocalPage> {
                 children: [
                   Column(
                     children: [
-                      _buildHeader(colors),
+                      _buildHeader(colors, groupTitle),
                       if (selecting)
                         // 多选模式：用选择栏替换常规控制区
                         // （对应 CeruMusic 中列表列头被整行替换的设计）。
@@ -162,12 +187,14 @@ class _LocalPageState extends ConsumerState<LocalPage> {
                           songs: songs,
                         )
                       else ...[
-                        _buildControls(colors, songs, scanProgress),
+                        _buildControls(colors, songs, scanProgress, isGroupOverview),
                         const SizedBox(height: AppSpacing.sm),
                       ],
                       Expanded(
                         child: songsAsync.when(
-                          data: (_) => _buildSongList(colors, songs, showLocateBtn),
+                          data: (_) => isGroupOverview
+                              ? _buildGroupOverview(colors, groups)
+                              : _buildSongList(colors, songs, showLocateBtn),
                           loading: () =>
                               const Center(child: CircularProgressIndicator()),
                           error: (e, _) =>
@@ -201,7 +228,7 @@ class _LocalPageState extends ConsumerState<LocalPage> {
     );
   }
 
-  Widget _buildHeader(ThemeColors colors) {
+  Widget _buildHeader(ThemeColors colors, String? groupTitle) {
     final isTablet = ResponsiveLayout.isTablet(context);
     return Padding(
       padding: EdgeInsets.symmetric(
@@ -210,6 +237,14 @@ class _LocalPageState extends ConsumerState<LocalPage> {
       ),
       child: Row(
         children: [
+          if (groupTitle != null)
+            GestureDetector(
+              onTap: () => ref.read(localSelectedGroupKeyProvider.notifier).state = null,
+              child: Padding(
+                padding: const EdgeInsets.only(right: AppSpacing.xs),
+                child: Icon(Icons.arrow_back, size: 22, color: colors.textPrimary),
+              ),
+            ),
           Container(
             width: 4,
             height: 24,
@@ -221,12 +256,14 @@ class _LocalPageState extends ConsumerState<LocalPage> {
           const SizedBox(width: AppSpacing.md),
           Expanded(
             child: Text(
-              context.tr('本地音乐库'),
+              groupTitle != null ? context.tr(groupTitle) : context.tr('本地音乐库'),
               style: TextStyle(
                 fontSize: isTablet ? 26 : 22,
                 fontWeight: FontWeight.bold,
                 color: colors.textPrimary,
               ),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
             ),
           ),
           GestureDetector(
@@ -255,35 +292,43 @@ class _LocalPageState extends ConsumerState<LocalPage> {
     );
   }
 
-  Widget _buildControls(ThemeColors colors, List<Song> songs, ScanProgress scanProgress) {
+  Widget _buildControls(
+    ThemeColors colors,
+    List<Song> songs,
+    ScanProgress scanProgress,
+    bool isGroupOverview,
+  ) {
     return Padding(
       padding: EdgeInsets.symmetric(horizontal: ResponsiveLayout.horizontalPadding(context)),
       child: Column(
         children: [
           Row(
             children: [
-              GestureDetector(
-                onTap: () => _playAll(songs),
-                child: Container(
-                  padding: const EdgeInsets.symmetric(horizontal: AppSpacing.md, vertical: AppSpacing.sm),
-                  decoration: BoxDecoration(
-                    color: colors.primary,
-                    borderRadius: BorderRadius.circular(AppRadius.full),
-                  ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Icon(Icons.play_arrow, size: 18, color: colors.textOnPrimary),
-                      const SizedBox(width: AppSpacing.xs),
-                      Text(
-                        context.tr('播放全部'),
-                        style: TextStyle(fontSize: 13, color: colors.textOnPrimary, fontWeight: FontWeight.w500),
-                      ),
-                    ],
+              // 分组概览里没有扁平列表，「播放全部」由每个分组卡片承担。
+              if (!isGroupOverview) ...[
+                GestureDetector(
+                  onTap: () => _playAll(songs),
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(horizontal: AppSpacing.md, vertical: AppSpacing.sm),
+                    decoration: BoxDecoration(
+                      color: colors.primary,
+                      borderRadius: BorderRadius.circular(AppRadius.full),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(Icons.play_arrow, size: 18, color: colors.textOnPrimary),
+                        const SizedBox(width: AppSpacing.xs),
+                        Text(
+                          context.tr('播放全部'),
+                          style: TextStyle(fontSize: 13, color: colors.textOnPrimary, fontWeight: FontWeight.w500),
+                        ),
+                      ],
+                    ),
                   ),
                 ),
-              ),
-              const SizedBox(width: AppSpacing.sm),
+                const SizedBox(width: AppSpacing.sm),
+              ],
               GestureDetector(
                 onTap: () => _scanLibrary(),
                 child: Container(
@@ -309,6 +354,20 @@ class _LocalPageState extends ConsumerState<LocalPage> {
                     borderRadius: BorderRadius.circular(AppRadius.md),
                   ),
                   child: Icon(Icons.more_horiz, size: 20, color: colors.textSecondary),
+                ),
+              ),
+              const SizedBox(width: AppSpacing.sm),
+              // 排序按钮：点击弹出锚定卡片选择排序方式。
+              GestureDetector(
+                key: _sortButtonKey,
+                onTap: () => _showSortMenu(colors),
+                child: Container(
+                  padding: const EdgeInsets.all(AppSpacing.sm),
+                  decoration: BoxDecoration(
+                    color: colors.surface,
+                    borderRadius: BorderRadius.circular(AppRadius.md),
+                  ),
+                  child: Icon(Icons.sort, size: 20, color: colors.textSecondary),
                 ),
               ),
               if (scanProgress.running) ...[
@@ -339,41 +398,240 @@ class _LocalPageState extends ConsumerState<LocalPage> {
   }
 
   Widget _buildSearchBar(ThemeColors colors) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: AppSpacing.md),
-      decoration: BoxDecoration(
-        color: colors.surface,
-        borderRadius: BorderRadius.circular(AppRadius.full),
-      ),
-      child: Row(
-        children: [
-          Icon(Icons.search, size: 18, color: colors.textHint),
-          const SizedBox(width: AppSpacing.sm),
-          Expanded(
-            child: TextField(
-              controller: _searchController,
-              onChanged: (value) {
-                ref.read(localSearchQueryProvider.notifier).state = value;
-              },
-              decoration: InputDecoration(
-                hintText: context.tr('搜索本地歌曲/歌手/专辑'),
-                border: InputBorder.none,
-                hintStyle: TextStyle(color: colors.textHint, fontSize: 14),
-              ),
-              style: TextStyle(color: colors.textPrimary, fontSize: 14),
+    final viewMode = ref.watch(localViewModeProvider);
+    final label = _viewModeLabel(viewMode);
+    return Row(
+      children: [
+        Expanded(
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: AppSpacing.md),
+            decoration: BoxDecoration(
+              color: colors.surface,
+              borderRadius: BorderRadius.circular(AppRadius.full),
+            ),
+            child: Row(
+              children: [
+                Icon(Icons.search, size: 18, color: colors.textHint),
+                const SizedBox(width: AppSpacing.sm),
+                Expanded(
+                  child: TextField(
+                    controller: _searchController,
+                    onChanged: (value) {
+                      ref.read(localSearchQueryProvider.notifier).state = value;
+                      // 搜索条件变化后原分组可能已不存在，回到分组概览。
+                      ref.read(localSelectedGroupKeyProvider.notifier).state = null;
+                    },
+                    decoration: InputDecoration(
+                      hintText: context.tr('搜索本地歌曲/歌手/专辑'),
+                      border: InputBorder.none,
+                      hintStyle: TextStyle(color: colors.textHint, fontSize: 14),
+                    ),
+                    style: TextStyle(color: colors.textPrimary, fontSize: 14),
+                  ),
+                ),
+                if (_searchController.text.isNotEmpty)
+                  GestureDetector(
+                    onTap: () {
+                      _searchController.clear();
+                      ref.read(localSearchQueryProvider.notifier).state = '';
+                      ref.read(localSelectedGroupKeyProvider.notifier).state = null;
+                    },
+                    child: Icon(Icons.close, size: 18, color: colors.textHint),
+                  ),
+              ],
             ),
           ),
-          if (_searchController.text.isNotEmpty)
-            GestureDetector(
-              onTap: () {
-                _searchController.clear();
-                ref.read(localSearchQueryProvider.notifier).state = '';
-              },
-              child: Icon(Icons.close, size: 18, color: colors.textHint),
+        ),
+        const SizedBox(width: AppSpacing.sm),
+        // 分类切换按钮：显示当前选中项名称，点击弹出选择卡片。
+        GestureDetector(
+          key: _classifyButtonKey,
+          onTap: () => _showClassifyMenu(colors, viewMode),
+          child: Container(
+            padding: const EdgeInsets.symmetric(
+              horizontal: AppSpacing.sm,
+              vertical: AppSpacing.xs,
             ),
-        ],
-      ),
+            decoration: BoxDecoration(
+              color: colors.primary.withValues(alpha: 0.12),
+              borderRadius: BorderRadius.circular(AppRadius.full),
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(Icons.category, size: 16, color: colors.primary),
+                const SizedBox(width: 4),
+                Text(
+                  context.tr(label),
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: colors.primary,
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
+                Icon(Icons.arrow_drop_down, size: 16, color: colors.primary),
+              ],
+            ),
+          ),
+        ),
+      ],
     );
+  }
+
+  String _viewModeLabel(LocalViewMode mode) {
+    switch (mode) {
+      case LocalViewMode.all:
+        return '全部';
+      case LocalViewMode.artist:
+        return '歌手';
+      case LocalViewMode.album:
+        return '专辑';
+      case LocalViewMode.folder:
+        return '文件夹';
+    }
+  }
+
+  IconData _viewModeIcon(LocalViewMode mode) {
+    switch (mode) {
+      case LocalViewMode.all:
+        return Icons.format_list_bulleted;
+      case LocalViewMode.artist:
+        return Icons.person_outline;
+      case LocalViewMode.album:
+        return Icons.album_outlined;
+      case LocalViewMode.folder:
+        return Icons.folder_outlined;
+    }
+  }
+
+  /// 排序按钮：以锚定卡片形式选择排序字段与方向（与分类卡片一致的交互）。
+  void _showSortMenu(ThemeColors colors) {
+    final renderBox =
+        _sortButtonKey.currentContext?.findRenderObject() as RenderBox?;
+    if (renderBox == null) return;
+
+    final overlay = Overlay.of(context).context.findRenderObject() as RenderBox;
+    final position = RelativeRect.fromRect(
+      Rect.fromPoints(
+        renderBox.localToGlobal(Offset.zero, ancestor: overlay),
+        renderBox.localToGlobal(
+          renderBox.size.bottomRight(Offset.zero),
+          ancestor: overlay,
+        ),
+      ),
+      Offset.zero & overlay.size,
+    );
+
+    final sort = ref.read(localSortProvider);
+    showMenu<LocalSort>(
+      context: context,
+      position: position,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(AppRadius.md),
+      ),
+      color: colors.surface,
+      elevation: 8,
+      constraints: const BoxConstraints(
+        minWidth: 200,
+        maxWidth: 280,
+        maxHeight: 380,
+      ),
+      items: [
+        for (final by in LocalSortBy.values)
+          for (final desc in [false, true])
+            PopupMenuItem<LocalSort>(
+              value: LocalSort(by: by, desc: desc),
+              height: 44,
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      context.tr(_sortOptionLabel(by, desc)),
+                      style: TextStyle(
+                        fontSize: 13,
+                        color: by == sort.by && desc == sort.desc
+                            ? colors.primary
+                            : colors.textPrimary,
+                        fontWeight: by == sort.by && desc == sort.desc
+                            ? FontWeight.w500
+                            : FontWeight.normal,
+                      ),
+                    ),
+                  ),
+                  if (by == sort.by && desc == sort.desc)
+                    Icon(Icons.check, size: 16, color: colors.primary),
+                ],
+              ),
+            ),
+      ],
+    ).then((selected) {
+      if (selected == null || !mounted) return;
+      ref.read(localSortProvider.notifier).set(selected);
+    });
+  }
+
+  /// 以搜索页「平台切换按钮」同样的锚定方式弹出分类选择卡片。
+  void _showClassifyMenu(ThemeColors colors, LocalViewMode current) {
+    final renderBox =
+        _classifyButtonKey.currentContext?.findRenderObject() as RenderBox?;
+    if (renderBox == null) return;
+
+    final overlay = Overlay.of(context).context.findRenderObject() as RenderBox;
+    final position = RelativeRect.fromRect(
+      Rect.fromPoints(
+        renderBox.localToGlobal(Offset.zero, ancestor: overlay),
+        renderBox.localToGlobal(
+          renderBox.size.bottomRight(Offset.zero),
+          ancestor: overlay,
+        ),
+      ),
+      Offset.zero & overlay.size,
+    );
+
+    showMenu<LocalViewMode>(
+      context: context,
+      position: position,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(AppRadius.md),
+      ),
+      color: colors.surface,
+      elevation: 8,
+      constraints: const BoxConstraints(minWidth: 140, maxWidth: 200),
+      items: LocalViewMode.values.map((mode) {
+        final selected = mode == current;
+        return PopupMenuItem<LocalViewMode>(
+          value: mode,
+          height: 44,
+          child: Row(
+            children: [
+              Icon(
+                _viewModeIcon(mode),
+                size: 18,
+                color: selected ? colors.primary : colors.textSecondary,
+              ),
+              const SizedBox(width: AppSpacing.sm),
+              Expanded(
+                child: Text(
+                  context.tr(_viewModeLabel(mode)),
+                  style: TextStyle(
+                    fontSize: 13,
+                    color: selected ? colors.primary : colors.textPrimary,
+                    fontWeight: selected ? FontWeight.w500 : FontWeight.normal,
+                  ),
+                ),
+              ),
+              if (selected)
+                Icon(Icons.check, size: 16, color: colors.primary),
+            ],
+          ),
+        );
+      }).toList(),
+    ).then((selected) {
+      if (selected == null || !mounted) return;
+      ref.read(localViewModeProvider.notifier).state = selected;
+      // 切换分类时回到分组概览（或「全部」列表）。
+      ref.read(localSelectedGroupKeyProvider.notifier).state = null;
+    });
   }
 
   Widget _buildSongList(ThemeColors colors, List<Song> songs, bool showLocateBtn) {
@@ -439,6 +697,33 @@ class _LocalPageState extends ConsumerState<LocalPage> {
             ),
           ),
       ],
+    );
+  }
+
+  /// 分类概览：歌手 / 专辑 / 文件夹的分组卡片列表。
+  Widget _buildGroupOverview(ThemeColors colors, List<LocalSongGroup> groups) {
+    if (groups.isEmpty) return _buildEmptyState(colors);
+
+    return ListView.separated(
+      padding: const EdgeInsets.only(
+        left: AppSpacing.lg,
+        right: AppSpacing.lg,
+        bottom: AppSpacing.xxxl + AppSpacing.huge,
+      ),
+      itemCount: groups.length,
+      separatorBuilder: (_, __) =>
+          const SizedBox(height: _LocalSongItem.separatorExtent),
+      itemBuilder: (context, index) {
+        final group = groups[index];
+        return _LocalGroupItem(
+          group: group,
+          colors: colors,
+          onTap: () => ref.read(localSelectedGroupKeyProvider.notifier).state = group.key,
+          onPlayAll: () => _playAll(
+            sortLocalSongs(group.songs, ref.read(localSortProvider)),
+          ),
+        );
+      },
     );
   }
 
@@ -512,7 +797,7 @@ class _LocalPageState extends ConsumerState<LocalPage> {
   }
 
   void _playSong(Song song) {
-    final songs = ref.read(filteredLocalSongsProvider);
+    final songs = ref.read(localDisplaySongsProvider);
     final index = songs.indexWhere((s) => s.id == song.id);
     final controller = ref.read(playbackControllerProvider.notifier);
     controller.setQueue(songs, startIndex: index >= 0 ? index : 0);
@@ -643,7 +928,7 @@ class _LocalPageState extends ConsumerState<LocalPage> {
   }
 
   void _showSongContextMenu(ThemeColors colors, Song song) {
-    final songs = ref.read(filteredLocalSongsProvider);
+    final songs = ref.read(localDisplaySongsProvider);
     showModalBottomSheet(
       context: context,
       // 用根导航器弹出，避免弹窗被 AppShell 中悬浮的迷你播放器遮挡
@@ -701,6 +986,19 @@ class _LocalPageState extends ConsumerState<LocalPage> {
     );
   }
 
+  String _sortOptionLabel(LocalSortBy by, bool desc) {
+    switch (by) {
+      case LocalSortBy.title:
+        return desc ? '按名称 · 降序' : '按名称 · 升序';
+      case LocalSortBy.artist:
+        return desc ? '按歌手 · 降序' : '按歌手 · 升序';
+      case LocalSortBy.addedAt:
+        return desc ? '按添加日期 · 最新在前' : '按添加日期 · 最早在前';
+      case LocalSortBy.duration:
+        return desc ? '按时长 · 从长到短' : '按时长 · 从短到长';
+    }
+  }
+
   Widget _contextMenuItem(ThemeColors colors, IconData icon, String label, VoidCallback onTap) {
     return InkWell(
       onTap: onTap,
@@ -754,7 +1052,7 @@ class _LocalPageState extends ConsumerState<LocalPage> {
                       context.tr('更多操作'),
                       style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600, color: colors.textPrimary),
                     ),
-                    const SizedBox(height: AppSpacing.md),
+
                     _contextMenuItem(colors, Icons.playlist_add, context.tr('添加全部到播放列表'), () {
                       Navigator.pop(context);
                       _addAllToPlaylist(songs);
@@ -1552,6 +1850,108 @@ class _LocalPageState extends ConsumerState<LocalPage> {
     } catch (_) {
       return null;
     }
+  }
+}
+
+/// 分类概览中的分组行（歌手 / 专辑 / 文件夹）。
+class _LocalGroupItem extends StatelessWidget {
+  const _LocalGroupItem({
+    required this.group,
+    required this.colors,
+    required this.onTap,
+    required this.onPlayAll,
+  });
+
+  final LocalSongGroup group;
+  final ThemeColors colors;
+  final VoidCallback onTap;
+  final VoidCallback onPlayAll;
+
+  IconData get _icon {
+    switch (group.kind) {
+      case LocalViewMode.artist:
+        return Icons.person_outline;
+      case LocalViewMode.album:
+        return Icons.album_outlined;
+      case LocalViewMode.folder:
+        return Icons.folder_outlined;
+      case LocalViewMode.all:
+        return Icons.music_note;
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return SizedBox(
+      height: 64,
+      child: Container(
+        padding: const EdgeInsets.all(AppSpacing.sm),
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(AppRadius.md),
+        ),
+        child: Row(
+          children: [
+            Expanded(
+              child: GestureDetector(
+                onTap: onTap,
+                child: Row(
+                  children: [
+                    Container(
+                      width: 44,
+                      height: 44,
+                      decoration: BoxDecoration(
+                        color: colors.primary.withValues(alpha: 0.12),
+                        borderRadius: BorderRadius.circular(AppRadius.sm),
+                      ),
+                      child: Icon(_icon, size: 22, color: colors.primary),
+                    ),
+                    const SizedBox(width: AppSpacing.md),
+                    Expanded(
+                      child: Column(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            group.name,
+                            style: TextStyle(
+                              fontSize: 14,
+                              fontWeight: FontWeight.w500,
+                              color: colors.textPrimary,
+                            ),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            group.subtitle,
+                            style: TextStyle(fontSize: 12, color: colors.textHint),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(width: AppSpacing.xs),
+            GestureDetector(
+              onTap: onPlayAll,
+              child: Container(
+                width: 32,
+                height: 32,
+                decoration: BoxDecoration(
+                  color: colors.surface,
+                  shape: BoxShape.circle,
+                ),
+                child: Icon(Icons.play_arrow, size: 18, color: colors.primary),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
   }
 }
 
