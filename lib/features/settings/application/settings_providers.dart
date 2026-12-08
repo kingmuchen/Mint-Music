@@ -212,7 +212,7 @@ final fullScreenBackgroundModeProvider =
 
 // -- app version (loaded once) --
 final appVersionProvider = FutureProvider<String>((ref) async {
-  return '1.2.4';
+  return '1.2.5';
 });
 
 class EqPreset {

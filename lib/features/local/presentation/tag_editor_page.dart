@@ -1,11 +1,16 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter/services.dart';
 import 'package:go_router/go_router.dart';
 import 'package:path_provider/path_provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import '../../../core/l10n/l10n.dart';
+import '../../../core/platform/media_scanner.dart';
+import '../../../core/platform/permission_helper.dart';
 import '../../../core/theme/app_spacing.dart';
 import '../../../core/theme/theme_provider.dart';
 import '../../../shared/services/cover_cache_service.dart';
@@ -65,31 +70,79 @@ class _TagEditorPageState extends ConsumerState<TagEditorPage>
     });
   }
 
-  void _loadSong() {
+  static const _draftKeyPrefix = 'tag_editor_draft_';
+
+  Future<Map<String, String>?> _readDraft(String songId) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString('$_draftKeyPrefix$songId');
+      if (raw == null || raw.isEmpty) return null;
+      final decoded = jsonDecode(raw) as Map<String, dynamic>;
+      return decoded.map(
+        (key, value) => MapEntry(key, value?.toString() ?? ''),
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// 申请全盘权限会跳到系统设置，可能把页面重建；先把表单存下来。
+  Future<void> _saveDraft(String songId) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(
+        '$_draftKeyPrefix$songId',
+        jsonEncode({
+          'title': _titleController.text,
+          'artist': _artistController.text,
+          'album': _albumController.text,
+          'year': _yearController.text,
+          'genre': _genreController.text,
+          'lrc': _lrcController.text,
+          'initialLrc': _initialLrc,
+          'cover': _selectedCoverPath ?? '',
+        }),
+      );
+    } catch (_) {}
+  }
+
+  Future<void> _clearDraft(String songId) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.remove('$_draftKeyPrefix$songId');
+    } catch (_) {}
+  }
+
+  Future<void> _loadSong() async {
     final songId = widget.songId;
     if (songId == null || songId.isEmpty) return;
 
     final repo = ref.read(localMusicRepositoryProvider);
     final song = repo.getSongById(songId);
-    if (song != null) {
-      setState(() {
-        _song = song;
-        _titleController.text = song.title;
-        _artistController.text = song.artist;
-        _albumController.text = song.album;
-        _yearController.text = song.year?.toString() ?? '';
-        _genreController.text = song.genre ?? '';
-        _lrcController.text = song.lrc ?? '';
-        _initialLrc = _lrcController.text;
-        _lyricsTouched = false;
-        _searchController.text = song.title;
-      });
+    if (song == null) return;
 
-      // 播放页在本地歌曲没有索引歌词时会从文件里提取内嵌歌词；
-      // 编辑页要保持一致，否则播放有歌词、这里却是空的。
-      if (_lrcController.text.isEmpty && song.filePath != null) {
-        _loadEmbeddedLyrics(song.filePath!);
-      }
+    final draft = await _readDraft(songId);
+    if (!mounted) return;
+
+    setState(() {
+      _song = song;
+      _titleController.text = draft?['title'] ?? song.title;
+      _artistController.text = draft?['artist'] ?? song.artist;
+      _albumController.text = draft?['album'] ?? song.album;
+      _yearController.text = draft?['year'] ?? song.year?.toString() ?? '';
+      _genreController.text = draft?['genre'] ?? song.genre ?? '';
+      _lrcController.text = draft?['lrc'] ?? song.lrc ?? '';
+      _initialLrc = draft?['initialLrc'] ?? _lrcController.text;
+      _lyricsTouched = false;
+      final cover = draft?['cover'];
+      _selectedCoverPath = cover != null && cover.isNotEmpty ? cover : null;
+      _searchController.text = _titleController.text;
+    });
+
+    // 播放页在本地歌曲没有索引歌词时会从文件里提取内嵌歌词；
+    // 编辑页要保持一致，否则播放有歌词、这里却是空的。
+    if (_lrcController.text.isEmpty && song.filePath != null) {
+      _loadEmbeddedLyrics(song.filePath!);
     }
   }
 
@@ -815,6 +868,15 @@ class _TagEditorPageState extends ConsumerState<TagEditorPage>
           final ext = dot >= 0 ? filePath.substring(dot + 1).toUpperCase() : '未知';
           warning = context.tr('当前格式（$ext）不支持写入文件标签，仅更新了应用内信息');
         } else {
+          // 公共目录在 Android 11+ 需要「所有文件访问权限」才能改写标签；
+          // 用真实写入探测，避免让 Android 10 的 legacy 用户去开无用的权限。
+          if (isPublicDirectory(filePath) && !await hasWriteAccess(filePath)) {
+            await _saveDraft(song.id);
+            if (!await ensureWriteAccess(filePath)) {
+              if (mounted) _showPermissionRequired();
+              return;
+            }
+          }
           await TagWriteService().writeLocalTags(
             filePath,
             title: title,
@@ -854,6 +916,7 @@ class _TagEditorPageState extends ConsumerState<TagEditorPage>
       // 换封面后让缩略图重新从 MediaStore 提取；播放队列/通知栏同步新元数据。
       CoverCacheService().invalidate(song.id);
       ref.read(playbackControllerProvider.notifier).updateSongInQueue(updated);
+      await _clearDraft(song.id);
 
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -866,12 +929,46 @@ class _TagEditorPageState extends ConsumerState<TagEditorPage>
       }
     } catch (e) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text(context.tr('保存失败: $e')), duration: Duration(seconds: 2)),
-        );
+        if (_isPermissionFailure(e)) {
+          _showPermissionRequired();
+        } else {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text(context.tr('保存失败: $e')),
+              duration: const Duration(seconds: 3),
+            ),
+          );
+        }
       }
     } finally {
       if (mounted) setState(() => _saving = false);
     }
+  }
+
+  bool _isPermissionFailure(Object e) {
+    if (e is! PlatformException) return false;
+    const writeCodes = {
+      'WRITE_TAGS_ERROR',
+      'WRITE_ARTWORK_ERROR',
+      'WRITE_TAGS_ARTWORK_ERROR',
+    };
+    if (!writeCodes.contains(e.code)) return false;
+    final message = '${e.message ?? ''} ${e.details ?? ''}';
+    return message.contains('UnableToCreateFileException') ||
+        message.contains('Cannot modify') ||
+        message.toLowerCase().contains('permission');
+  }
+
+  void _showPermissionRequired() {
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(context.tr('需要「所有文件访问权限」才能修改公共目录中的音乐标签')),
+        duration: const Duration(seconds: 8),
+        action: SnackBarAction(
+          label: context.tr('去开启'),
+          onPressed: () => openManageStorageSettings(),
+        ),
+      ),
+    );
   }
 }
