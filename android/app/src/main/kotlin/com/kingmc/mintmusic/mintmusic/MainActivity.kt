@@ -31,6 +31,7 @@ private const val kEffectChannelCount = 2
 private const val AUDIO_EFFECTS_TAG = "MintAudioEffects"
 
 private const val DIRECTORY_CHANNEL = "com.mintmusic/directory"
+private const val UPDATE_CHANNEL = "com.mintmusic/update"
 
 class MainActivity : AudioServiceActivity() {
     private val MEDIA_CHANNEL = "com.mintmusic/media"
@@ -78,6 +79,38 @@ class MainActivity : AudioServiceActivity() {
                 }
             }
 
+        // 应用内更新：ABI 选择、安装权限检查、FileProvider 拉起系统安装器
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, UPDATE_CHANNEL)
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "getPrimaryAbi" -> result.success(primaryAbi())
+                    "canInstallUnknownApps" -> result.success(
+                        Build.VERSION.SDK_INT < Build.VERSION_CODES.O ||
+                            packageManager.canRequestPackageInstalls()
+                    )
+                    "openInstallPermissionSettings" -> {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                            try {
+                                val intent = Intent(
+                                    Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                    Uri.parse("package:$packageName"),
+                                ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                startActivity(intent)
+                                result.success(true)
+                            } catch (_: Exception) {
+                                result.success(false)
+                            }
+                        } else {
+                            result.success(false)
+                        }
+                    }
+                    "installApk" -> result.success(
+                        installApk(call.argument<String>("path").orEmpty())
+                    )
+                    else -> result.notImplemented()
+                }
+            }
+
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, TAG_WRITER_CHANNEL)
             .setMethodCallHandler(TagWriterHandler(this))
 
@@ -93,6 +126,49 @@ class MainActivity : AudioServiceActivity() {
         val desktopLyricHandler = DesktopLyricOverlayHandler(this)
         desktopLyricHandler.attachChannel(desktopLyricChannel)
         desktopLyricChannel.setMethodCallHandler(desktopLyricHandler)
+    }
+
+    @Suppress("DEPRECATION")
+    private fun primaryAbi(): String {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            Build.SUPPORTED_ABIS.firstOrNull().orEmpty()
+        } else {
+            Build.CPU_ABI
+        }
+    }
+
+    private fun isPathInside(root: String?, target: File): Boolean {
+        if (root.isNullOrEmpty()) return false
+        val canonicalRoot = File(root).canonicalPath
+        val canonicalTarget = target.canonicalPath
+        return canonicalTarget == canonicalRoot ||
+            canonicalTarget.startsWith(canonicalRoot + File.separator)
+    }
+
+    /** 用应用私有目录中的 APK 拉起系统安装器，拒绝应用私有目录之外的路径。 */
+    private fun installApk(path: String): Boolean {
+        if (path.isEmpty()) return false
+        return try {
+            val apk = File(path).canonicalFile
+            val roots = listOf(
+                cacheDir.path,
+                filesDir.path,
+                getExternalFilesDir(null)?.path,
+            )
+            if (roots.none { isPathInside(it, apk) }) return false
+            if (!apk.exists() || !apk.name.endsWith(".apk", ignoreCase = true)) return false
+
+            val uri = FileProvider.getUriForFile(this, "${packageName}.fileprovider", apk)
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(intent)
+            true
+        } catch (_: Exception) {
+            false
+        }
     }
 
     /**

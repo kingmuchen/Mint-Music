@@ -1,11 +1,20 @@
+import 'dart:io';
+
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
+import 'package:path_provider/path_provider.dart';
 import '../../../core/l10n/l10n.dart';
 import '../../../core/theme/app_spacing.dart';
 import '../../../core/theme/theme_provider.dart';
+import '../../../shared/services/cover_cache_service.dart';
+import '../../../shared/widgets/music_cover_image.dart';
 import '../application/local_providers.dart';
+import '../../download/domain/services/tag_write_service.dart';
+import '../../player/application/playback_controller.dart';
 import '../../player/domain/models/song.dart';
+import '../../player/domain/services/embedded_lyrics_extractor.dart';
 import '../../plugin/application/plugin_providers.dart';
 
 class TagEditorPage extends ConsumerStatefulWidget {
@@ -29,6 +38,12 @@ class _TagEditorPageState extends ConsumerState<TagEditorPage>
   late TextEditingController _searchController;
 
   Song? _song;
+  /// 进入页面时的歌词基线；用来判断用户是否真的改过歌词。
+  /// 未改动时不写 LYRICS 标签，避免回退读取失败时误删文件里已有的歌词。
+  String _initialLrc = '';
+  bool _lyricsTouched = false;
+  /// 用户新选的封面（已复制到应用目录），优先于歌曲原有 coverUrl 展示。
+  String? _selectedCoverPath;
   bool _saving = false;
   bool _searching = false;
   List<Song> _searchResults = [];
@@ -63,10 +78,33 @@ class _TagEditorPageState extends ConsumerState<TagEditorPage>
         _artistController.text = song.artist;
         _albumController.text = song.album;
         _yearController.text = song.year?.toString() ?? '';
-        _genreController.text = '';
+        _genreController.text = song.genre ?? '';
         _lrcController.text = song.lrc ?? '';
+        _initialLrc = _lrcController.text;
+        _lyricsTouched = false;
         _searchController.text = song.title;
       });
+
+      // 播放页在本地歌曲没有索引歌词时会从文件里提取内嵌歌词；
+      // 编辑页要保持一致，否则播放有歌词、这里却是空的。
+      if (_lrcController.text.isEmpty && song.filePath != null) {
+        _loadEmbeddedLyrics(song.filePath!);
+      }
+    }
+  }
+
+  Future<void> _loadEmbeddedLyrics(String filePath) async {
+    try {
+      final lrc = await EmbeddedLyricsExtractor.extract(filePath);
+      if (!mounted || lrc == null || lrc.isEmpty) return;
+      // 用户已经开始输入时不覆盖。
+      if (_lyricsTouched || _lrcController.text.isNotEmpty) return;
+      setState(() {
+        _lrcController.text = lrc;
+        _initialLrc = lrc;
+      });
+    } catch (_) {
+      // 提取失败就保持空输入框，不影响其它字段编辑。
     }
   }
 
@@ -246,38 +284,70 @@ class _TagEditorPageState extends ConsumerState<TagEditorPage>
     );
   }
 
+  Widget _buildCoverPlaceholder(ThemeColors colors) {
+    return Container(
+      color: colors.surfaceVariant,
+      child: Column(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          Icon(Icons.music_note, size: 48, color: colors.primary.withValues(alpha: 0.5)),
+          const SizedBox(height: AppSpacing.xs),
+          Text(
+            context.tr('点击选择封面'),
+            style: TextStyle(fontSize: 11, color: colors.textHint),
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _buildCoverSection(ThemeColors colors) {
+    final coverUrl = _selectedCoverPath ?? _song?.coverUrl;
     return Center(
       child: Column(
         children: [
-          Container(
-            width: 160,
-            height: 160,
-            decoration: BoxDecoration(
-              color: colors.surfaceVariant,
-              borderRadius: BorderRadius.circular(AppRadius.lg),
-              image: _song?.coverUrl != null
-                  ? DecorationImage(
-                      image: NetworkImage(_song!.coverUrl!),
+          GestureDetector(
+            onTap: _pickCover,
+            child: Stack(
+              children: [
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(AppRadius.lg),
+                  child: SizedBox(
+                    width: 160,
+                    height: 160,
+                    child: MusicCoverImage(
+                      url: coverUrl,
+                      songId: _song?.id,
+                      mediaStoreId: _song?.mediaStoreId,
+                      width: 160,
+                      height: 160,
                       fit: BoxFit.cover,
-                    )
-                  : null,
+                      placeholder: _buildCoverPlaceholder(colors),
+                      errorWidget: _buildCoverPlaceholder(colors),
+                    ),
+                  ),
+                ),
+                Positioned(
+                  right: 6,
+                  bottom: 6,
+                  child: Container(
+                    padding: const EdgeInsets.all(6),
+                    decoration: BoxDecoration(
+                      color: colors.surface.withValues(alpha: 0.9),
+                      borderRadius: BorderRadius.circular(AppRadius.full),
+                    ),
+                    child: Icon(Icons.photo_camera, size: 16, color: colors.textPrimary),
+                  ),
+                ),
+              ],
             ),
-            child: _song?.coverUrl == null
-                ? Column(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      Icon(Icons.music_note, size: 48, color: colors.primary.withValues(alpha: 0.5)),
-                      const SizedBox(height: AppSpacing.xs),
-                      Text(
-                        context.tr(_song?.hasCover == true ? '有封面' : '无封面'),
-                        style: TextStyle(fontSize: 11, color: colors.textHint),
-                      ),
-                    ],
-                  )
-                : null,
           ),
           const SizedBox(height: AppSpacing.sm),
+          Text(
+            context.tr('点击封面选择本地图片'),
+            style: TextStyle(fontSize: 11, color: colors.textHint),
+          ),
+          const SizedBox(height: AppSpacing.xs),
           if (_song?.filePath != null)
             Text(
               _song!.filePath!.split(RegExp(r'[/\\]')).last,
@@ -299,6 +369,45 @@ class _TagEditorPageState extends ConsumerState<TagEditorPage>
         ],
       ),
     );
+  }
+
+  Future<void> _pickCover() async {
+    try {
+      final result = await FilePicker.platform.pickFiles(
+        type: FileType.image,
+        allowCompression: false,
+      );
+      if (result == null || result.files.isEmpty) return;
+
+      final path = result.files.first.path;
+      if (path == null || path.isEmpty) return;
+
+      final bytes = await File(path).readAsBytes();
+      if (bytes.isEmpty) return;
+
+      // 相册返回的路径可能是临时文件；复制到应用目录，保存后缩略图才不会丢失。
+      final dir = await getApplicationSupportDirectory();
+      final dot = path.lastIndexOf('.');
+      var ext = dot > 0 ? path.substring(dot).toLowerCase() : '.jpg';
+      if (!const {'.jpg', '.jpeg', '.png', '.webp'}.contains(ext)) ext = '.jpg';
+      final target = File(
+        '${dir.path}${Platform.pathSeparator}tag_cover_${_song?.id ?? 'song'}$ext',
+      );
+      await target.writeAsBytes(bytes, flush: true);
+
+      if (mounted) {
+        setState(() => _selectedCoverPath = target.path);
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(context.tr('选择封面失败: $e')),
+            duration: const Duration(seconds: 2),
+          ),
+        );
+      }
+    }
   }
 
   Widget _buildField(
@@ -365,6 +474,7 @@ class _TagEditorPageState extends ConsumerState<TagEditorPage>
                 onTap: () {
                   setState(() {
                     _lrcController.clear();
+                    _lyricsTouched = true;
                   });
                 },
                 child: Text(
@@ -380,6 +490,7 @@ class _TagEditorPageState extends ConsumerState<TagEditorPage>
           child: TextField(
             controller: _lrcController,
             maxLines: null,
+            onChanged: (_) => _lyricsTouched = true,
             style: TextStyle(
               fontSize: 13,
               color: colors.textPrimary,
@@ -498,22 +609,22 @@ class _TagEditorPageState extends ConsumerState<TagEditorPage>
       padding: const EdgeInsets.symmetric(vertical: AppSpacing.sm),
       child: Row(
         children: [
-          Container(
-            width: 44,
-            height: 44,
-            decoration: BoxDecoration(
-              color: colors.surfaceVariant,
-              borderRadius: BorderRadius.circular(AppRadius.sm),
-              image: item.coverUrl != null
-                  ? DecorationImage(
-                      image: NetworkImage(item.coverUrl!),
-                      fit: BoxFit.cover,
-                    )
-                  : null,
+          ClipRRect(
+            borderRadius: BorderRadius.circular(AppRadius.sm),
+            child: SizedBox(
+              width: 44,
+              height: 44,
+              child: MusicCoverImage(
+                url: item.coverUrl,
+                width: 44,
+                height: 44,
+                fit: BoxFit.cover,
+                placeholder: Container(
+                  color: colors.surfaceVariant,
+                  child: Icon(Icons.music_note, size: 20, color: colors.textHint),
+                ),
+              ),
             ),
-            child: item.coverUrl == null
-                ? Icon(Icons.music_note, size: 20, color: colors.textHint)
-                : null,
           ),
           const SizedBox(width: AppSpacing.md),
           Expanded(
@@ -652,6 +763,7 @@ class _TagEditorPageState extends ConsumerState<TagEditorPage>
       final lyric = await manager.getLyric(result);
       if (lyric != null && lyric.isNotEmpty) {
         _lrcController.text = lyric;
+        _lyricsTouched = true;
       }
 
       _tabController.animateTo(0);
@@ -679,24 +791,76 @@ class _TagEditorPageState extends ConsumerState<TagEditorPage>
   }
 
   Future<void> _handleSave() async {
-    if (_song == null) return;
+    final song = _song;
+    if (song == null) return;
 
     setState(() => _saving = true);
 
     try {
-      final updated = _song!.copyWith(
-        title: _titleController.text.trim().isEmpty ? null : _titleController.text.trim(),
-        artist: _artistController.text.trim().isEmpty ? null : _artistController.text.trim(),
-        album: _albumController.text.trim().isEmpty ? null : _albumController.text.trim(),
-        year: int.tryParse(_yearController.text.trim()),
-        lrc: _lrcController.text.trim().isEmpty ? null : _lrcController.text.trim(),
+      final title = _titleController.text.trim();
+      final artist = _artistController.text.trim();
+      final album = _albumController.text.trim();
+      final yearText = _yearController.text.trim();
+      final year = int.tryParse(yearText);
+      final genre = _genreController.text.trim();
+      final lrc = _lrcController.text.trim();
+      final lyricsChanged = lrc != _initialLrc.trim();
+
+      // 先写音频文件本身，失败时不更新索引，避免出现「提示成功但文件没变」。
+      final filePath = song.filePath;
+      String? warning;
+      if (filePath != null && filePath.isNotEmpty) {
+        if (!TagWriteService.isSupportedFormat(filePath)) {
+          final dot = filePath.lastIndexOf('.');
+          final ext = dot >= 0 ? filePath.substring(dot + 1).toUpperCase() : '未知';
+          warning = context.tr('当前格式（$ext）不支持写入文件标签，仅更新了应用内信息');
+        } else {
+          await TagWriteService().writeLocalTags(
+            filePath,
+            title: title,
+            artist: artist,
+            album: album,
+            year: year?.toString() ?? '',
+            genre: genre,
+            // 没动过歌词就不写 LYRICS，避免提取失败时把已有内嵌歌词擦掉。
+            lyrics: lyricsChanged ? lrc : null,
+            artworkPath: _selectedCoverPath,
+            // 在线匹配得到的封面也要写进文件；本地选图优先，避免重复下载。
+            artworkUrl: _selectedCoverPath == null ? song.coverUrl : null,
+          );
+        }
+      }
+
+      final newCoverUrl = _selectedCoverPath ?? song.coverUrl;
+      final updated = song.copyWith(
+        title: title.isNotEmpty ? title : '未知曲目',
+        artist: artist.isNotEmpty ? artist : '未知艺术家',
+        album: album.isNotEmpty ? album : '未知专辑',
+        year: year,
+        clearYear: year == null,
+        genre: genre.isEmpty ? null : genre,
+        clearGenre: genre.isEmpty,
+        lrc: lyricsChanged && lrc.isNotEmpty ? lrc : null,
+        clearLrc: lyricsChanged && lrc.isEmpty,
+        coverUrl: newCoverUrl,
+        hasCover: newCoverUrl != null && newCoverUrl.isNotEmpty ? true : song.hasCover,
       );
 
-      await ref.read(localMusicNotifierProvider.notifier).upsertSong(updated);
+      await ref.read(localMusicNotifierProvider.notifier).upsertSong(
+            updated,
+            forceOverwrite: true,
+          );
+
+      // 换封面后让缩略图重新从 MediaStore 提取；播放队列/通知栏同步新元数据。
+      CoverCacheService().invalidate(song.id);
+      ref.read(playbackControllerProvider.notifier).updateSongInQueue(updated);
 
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text(context.tr('标签已保存')), duration: const Duration(seconds: 2)),
+          SnackBar(
+            content: Text(warning ?? context.tr('标签已保存')),
+            duration: Duration(seconds: warning != null ? 4 : 2),
+          ),
         );
         context.pop();
       }

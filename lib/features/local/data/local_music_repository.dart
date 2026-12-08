@@ -426,6 +426,7 @@ class LocalMusicRepository {
       sampleRate: a.sampleRate ?? b.sampleRate,
       channels: a.channels ?? b.channels,
       year: a.year ?? b.year,
+      genre: a.genre ?? b.genre,
       mediaStoreId: a.mediaStoreId ?? b.mediaStoreId,
       // DATE_ADDED 来自扫描结果，优先取新扫描到的值。
       dateAdded: b.dateAdded ?? a.dateAdded,

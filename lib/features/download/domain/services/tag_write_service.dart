@@ -106,7 +106,7 @@ class TagWriteService {
         debugPrint(
           '[TagWriteService] 写入标签+封面: title=$titleStr, artist=$artistStr, album=$albumStr, hasLyrics=${lrcToEmbed != null}, artworkSize=${coverBytes?.length}',
         );
-        await _writeTagsAndArtwork(
+        await writeTagsAndArtwork(
           songPath,
           title: titleStr,
           artist: artistStr,
@@ -119,7 +119,7 @@ class TagWriteService {
         debugPrint(
           '[TagWriteService] 写入标签: title=$titleStr, artist=$artistStr, album=$albumStr, hasLyrics=${lrcToEmbed != null}',
         );
-        await _writeTags(
+        await writeTags(
           songPath,
           title: titleStr,
           artist: artistStr,
@@ -143,13 +143,98 @@ class TagWriteService {
     }
   }
 
-  Future<void> _writeTags(
+  /// 原生写入器（jaudiotagger）能可靠处理的扩展名。
+  /// WAV 会被原生侧直接跳过，APE / DSD / DFF / DSF 支持不完整，均不在此列。
+  static bool isSupportedFormat(String filePath) {
+    final dot = filePath.lastIndexOf('.');
+    if (dot < 0) return false;
+    return const {'.mp3', '.flac', '.m4a', '.aac', '.ogg', '.wma'}
+        .contains(filePath.substring(dot).toLowerCase());
+  }
+
+  /// 供「编辑标签」页调用：把表单内容直接写进音频文件。
+  ///
+  /// - 传 `null` 表示不修改该字段；传空字符串表示清空该字段。
+  /// - [artworkPath] 是用户从本地选中的图片；[artworkUrl] 是在线匹配得到的网络封面。
+  ///   二者只会取一个，优先本地图片。
+  Future<void> writeLocalTags(
+    String filePath, {
+    String? title,
+    String? artist,
+    String? album,
+    String? year,
+    String? genre,
+    String? lyrics,
+    String? artworkPath,
+    String? artworkUrl,
+  }) async {
+    final file = File(filePath);
+    if (!await file.exists()) {
+      throw FileSystemException('音频文件不存在', filePath);
+    }
+
+    Uint8List? artwork;
+    if (artworkPath != null && artworkPath.isNotEmpty) {
+      final image = File(artworkPath);
+      if (await image.exists()) {
+        final bytes = await image.readAsBytes();
+        if (bytes.isNotEmpty) artwork = bytes;
+      }
+    } else if (artworkUrl != null &&
+        artworkUrl.isNotEmpty &&
+        artworkUrl.startsWith('http')) {
+      try {
+        final response = await Dio().get<List<int>>(
+          artworkUrl,
+          options: Options(
+            responseType: ResponseType.bytes,
+            receiveTimeout: const Duration(seconds: 8),
+          ),
+        );
+        final bytes = response.data;
+        if (bytes != null && bytes.isNotEmpty) {
+          artwork = Uint8List.fromList(bytes);
+        }
+      } catch (e) {
+        debugPrint('[TagWriteService] 下载在线封面失败: $e');
+      }
+    }
+
+    if (artwork != null) {
+      await writeTagsAndArtwork(
+        filePath,
+        title: title,
+        artist: artist,
+        album: album,
+        albumArtist: artist,
+        lyrics: lyrics,
+        year: year,
+        genre: genre,
+        artwork: artwork,
+      );
+    } else {
+      await writeTags(
+        filePath,
+        title: title,
+        artist: artist,
+        album: album,
+        albumArtist: artist,
+        lyrics: lyrics,
+        year: year,
+        genre: genre,
+      );
+    }
+  }
+
+  Future<void> writeTags(
     String filePath, {
     String? title,
     String? artist,
     String? album,
     String? albumArtist,
     String? lyrics,
+    String? year,
+    String? genre,
   }) async {
     try {
       final args = <String, dynamic>{
@@ -159,10 +244,12 @@ class TagWriteService {
         if (album != null) 'album': album,
         if (albumArtist != null) 'albumArtist': albumArtist,
         if (lyrics != null) 'lyrics': lyrics,
+        if (year != null) 'year': year,
+        if (genre != null) 'genre': genre,
       };
-      debugPrint('[TagWriteService] _writeTags args: $args');
+      debugPrint('[TagWriteService] writeTags args: $args');
       await _channel.invokeMethod<bool>('writeTags', args);
-      debugPrint('[TagWriteService] _writeTags 成功');
+      debugPrint('[TagWriteService] writeTags 成功');
     } on PlatformException catch (e) {
       debugPrint(
         '[TagWriteService] writeTags PlatformException: ${e.code} - ${e.message}',
@@ -171,16 +258,16 @@ class TagWriteService {
     }
   }
 
-  Future<void> _writeArtwork(String filePath, Uint8List artwork) async {
+  Future<void> writeArtwork(String filePath, Uint8List artwork) async {
     try {
       debugPrint(
-        '[TagWriteService] _writeArtwork: path=$filePath, size=${artwork.length}',
+        '[TagWriteService] writeArtwork: path=$filePath, size=${artwork.length}',
       );
       await _channel.invokeMethod<bool>('writeArtwork', {
         'filePath': filePath,
         'artwork': artwork,
       });
-      debugPrint('[TagWriteService] _writeArtwork 成功');
+      debugPrint('[TagWriteService] writeArtwork 成功');
     } on PlatformException catch (e) {
       debugPrint(
         '[TagWriteService] writeArtwork PlatformException: ${e.code} - ${e.message}',
@@ -189,13 +276,15 @@ class TagWriteService {
     }
   }
 
-  Future<void> _writeTagsAndArtwork(
+  Future<void> writeTagsAndArtwork(
     String filePath, {
     String? title,
     String? artist,
     String? album,
     String? albumArtist,
     String? lyrics,
+    String? year,
+    String? genre,
     Uint8List? artwork,
   }) async {
     try {
@@ -206,13 +295,15 @@ class TagWriteService {
         if (album != null) 'album': album,
         if (albumArtist != null) 'albumArtist': albumArtist,
         if (lyrics != null) 'lyrics': lyrics,
+        if (year != null) 'year': year,
+        if (genre != null) 'genre': genre,
         if (artwork != null) 'artwork': artwork,
       };
       debugPrint(
-        '[TagWriteService] _writeTagsAndArtwork args: filePath=$filePath, title=$title, artist=$artist, album=$album, albumArtist=$albumArtist, hasLyrics=${lyrics != null}, hasArtwork=${artwork != null}',
+        '[TagWriteService] writeTagsAndArtwork args: filePath=$filePath, title=$title, artist=$artist, album=$album, albumArtist=$albumArtist, year=$year, genre=$genre, hasLyrics=${lyrics != null}, hasArtwork=${artwork != null}',
       );
       await _channel.invokeMethod<bool>('writeTagsAndArtwork', args);
-      debugPrint('[TagWriteService] _writeTagsAndArtwork 成功');
+      debugPrint('[TagWriteService] writeTagsAndArtwork 成功');
     } on PlatformException catch (e) {
       debugPrint(
         '[TagWriteService] writeTagsAndArtwork PlatformException: ${e.code} - ${e.message}',

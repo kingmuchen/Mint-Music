@@ -16,6 +16,7 @@ class Song {
   final int? sampleRate;
   final int? channels;
   final int? year;
+  final String? genre;
   final int? mediaStoreId;
 
   /// 本地歌曲加入媒体库的时间（MediaStore DATE_ADDED，毫秒）。
@@ -49,6 +50,7 @@ class Song {
     this.sampleRate,
     this.channels,
     this.year,
+    this.genre,
     this.mediaStoreId,
     this.dateAdded,
     this.hash,
@@ -85,6 +87,7 @@ class Song {
     int? sampleRate,
     int? channels,
     int? year,
+    String? genre,
     int? mediaStoreId,
     int? dateAdded,
     String? hash,
@@ -95,6 +98,9 @@ class Song {
     bool clearSourceUrl = false,
     bool clearSourceHeaders = false,
     bool clearSourceQuality = false,
+    bool clearYear = false,
+    bool clearGenre = false,
+    bool clearLrc = false,
   }) {
     return Song(
       id: id ?? this.id,
@@ -109,11 +115,12 @@ class Song {
       filePath: filePath ?? this.filePath,
       hasCover: hasCover ?? this.hasCover,
       coverKey: coverKey ?? this.coverKey,
-      lrc: lrc ?? this.lrc,
+      lrc: clearLrc ? null : lrc ?? this.lrc,
       bitrate: bitrate ?? this.bitrate,
       sampleRate: sampleRate ?? this.sampleRate,
       channels: channels ?? this.channels,
-      year: year ?? this.year,
+      year: clearYear ? null : year ?? this.year,
+      genre: clearGenre ? null : genre ?? this.genre,
       mediaStoreId: mediaStoreId ?? this.mediaStoreId,
       dateAdded: dateAdded ?? this.dateAdded,
       hash: hash ?? this.hash,
@@ -181,6 +188,7 @@ class Song {
       'sampleRate': sampleRate,
       'channels': channels,
       'year': year,
+      'genre': genre,
       'mediaStoreId': mediaStoreId,
       'dateAdded': dateAdded,
       'hash': hash,
@@ -210,6 +218,7 @@ class Song {
       sampleRate: json['sampleRate'],
       channels: json['channels'],
       year: json['year'],
+      genre: json['genre'],
       mediaStoreId: json['mediaStoreId'],
       // 旧索引没有该字段；避免老数据反序列化失败。
       dateAdded: json['dateAdded'] is int ? json['dateAdded'] as int : null,

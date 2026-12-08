@@ -40,8 +40,10 @@ class TagWriterHandler(private val context: Context) : MethodChannel.MethodCallH
             val album = call.argument<String>("album")
             val albumArtist = call.argument<String>("albumArtist")
             val lyrics = call.argument<String>("lyrics")
+            val year = call.argument<String>("year")
+            val genre = call.argument<String>("genre")
 
-            Log.d(TAG, "writeTags: filePath=$filePath, title=$title, artist=$artist, album=$album, albumArtist=$albumArtist, hasLyrics=${lyrics != null}")
+            Log.d(TAG, "writeTags: filePath=$filePath, title=$title, artist=$artist, album=$album, albumArtist=$albumArtist, year=$year, genre=$genre, hasLyrics=${lyrics != null}")
 
             val file = File(filePath)
             if (!file.exists()) {
@@ -62,7 +64,7 @@ class TagWriterHandler(private val context: Context) : MethodChannel.MethodCallH
 
             Log.d(TAG, "writeTags: tag class=${existingTag.javaClass.simpleName}")
 
-            writeTagFields(existingTag, title, artist, album, albumArtist, lyrics)
+            writeTagFields(existingTag, title, artist, album, albumArtist, lyrics, year, genre)
 
             AudioFileIO.write(audioFile)
             Log.d(TAG, "writeTags: successfully wrote tags to $filePath")
@@ -142,9 +144,11 @@ class TagWriterHandler(private val context: Context) : MethodChannel.MethodCallH
             val album = call.argument<String>("album")
             val albumArtist = call.argument<String>("albumArtist")
             val lyrics = call.argument<String>("lyrics")
+            val year = call.argument<String>("year")
+            val genre = call.argument<String>("genre")
             val artworkData = call.argument<ByteArray>("artwork")
 
-            Log.d(TAG, "writeTagsAndArtwork: filePath=$filePath, title=$title, artist=$artist, album=$album, albumArtist=$albumArtist, hasLyrics=${lyrics != null}, hasArtwork=${artworkData != null}")
+            Log.d(TAG, "writeTagsAndArtwork: filePath=$filePath, title=$title, artist=$artist, album=$album, albumArtist=$albumArtist, year=$year, genre=$genre, hasLyrics=${lyrics != null}, hasArtwork=${artworkData != null}")
 
             val file = File(filePath)
             if (!file.exists()) {
@@ -165,7 +169,7 @@ class TagWriterHandler(private val context: Context) : MethodChannel.MethodCallH
 
             Log.d(TAG, "writeTagsAndArtwork: tag class=${tag.javaClass.simpleName}")
 
-            writeTagFields(tag, title, artist, album, albumArtist, lyrics)
+            writeTagFields(tag, title, artist, album, albumArtist, lyrics, year, genre)
 
             if (artworkData != null) {
                 val mimeType = detectMimeType(artworkData)
@@ -201,48 +205,30 @@ class TagWriterHandler(private val context: Context) : MethodChannel.MethodCallH
         artist: String?,
         album: String?,
         albumArtist: String?,
-        lyrics: String?
+        lyrics: String?,
+        year: String? = null,
+        genre: String? = null
     ) {
-        try {
-            if (title != null) {
-                tag.deleteField(FieldKey.TITLE)
-                tag.addField(FieldKey.TITLE, title)
+        // null = 不修改；空字符串 = 用户主动清空该字段（删除旧值但不写入新值）。
+        fun writeField(field: FieldKey, value: String?) {
+            if (value == null) return
+            try {
+                tag.deleteField(field)
+                if (value.isNotEmpty()) {
+                    tag.addField(field, value)
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to write ${field.name}: ${e.message}")
             }
-        } catch (e: Exception) {
-            Log.w(TAG, "Failed to write title: ${e.message}")
         }
-        try {
-            if (artist != null) {
-                tag.deleteField(FieldKey.ARTIST)
-                tag.addField(FieldKey.ARTIST, artist)
-            }
-        } catch (e: Exception) {
-            Log.w(TAG, "Failed to write artist: ${e.message}")
-        }
-        try {
-            if (album != null) {
-                tag.deleteField(FieldKey.ALBUM)
-                tag.addField(FieldKey.ALBUM, album)
-            }
-        } catch (e: Exception) {
-            Log.w(TAG, "Failed to write album: ${e.message}")
-        }
-        try {
-            if (albumArtist != null) {
-                tag.deleteField(FieldKey.ALBUM_ARTIST)
-                tag.addField(FieldKey.ALBUM_ARTIST, albumArtist)
-            }
-        } catch (e: Exception) {
-            Log.w(TAG, "Failed to write albumArtist: ${e.message}")
-        }
-        try {
-            if (lyrics != null) {
-                tag.deleteField(FieldKey.LYRICS)
-                tag.addField(FieldKey.LYRICS, lyrics)
-            }
-        } catch (e: Exception) {
-            Log.w(TAG, "Failed to write lyrics: ${e.message}")
-        }
+
+        writeField(FieldKey.TITLE, title)
+        writeField(FieldKey.ARTIST, artist)
+        writeField(FieldKey.ALBUM, album)
+        writeField(FieldKey.ALBUM_ARTIST, albumArtist)
+        writeField(FieldKey.LYRICS, lyrics)
+        writeField(FieldKey.YEAR, year)
+        writeField(FieldKey.GENRE, genre)
     }
 
     private fun writeFlacPicture(tag: FlacTag, artworkData: ByteArray, mimeType: String) {
