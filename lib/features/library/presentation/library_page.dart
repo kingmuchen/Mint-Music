@@ -599,7 +599,10 @@ class LibraryPage extends ConsumerWidget {
     ThemeColors colors,
     WidgetRef ref,
   ) {
-    final pluginMenus = ref.read(v2PluginServiceProvider).playlistImportMenus;
+    final pluginMenus = [
+      ...ref.read(v2PluginServiceProvider).playlistImportMenus,
+      ...ref.read(v3PluginServiceProvider).playlistImportMenus,
+    ];
     final maxHeight = MediaQuery.of(context).size.height * 0.8;
     showDialog(
       context: context,
@@ -701,9 +704,14 @@ class LibraryPage extends ConsumerWidget {
   ) async {
     final messenger = ScaffoldMessenger.of(context);
     try {
-      await ref
-          .read(v2PluginServiceProvider)
-          .invokePlaylistImportMenu(menu.pluginId, menu.id);
+      final v3 = ref.read(v3PluginServiceProvider);
+      if (v3.hosts.containsKey(menu.pluginId)) {
+        await v3.invokePlaylistImportMenu(menu.pluginId, menu.id);
+      } else {
+        await ref
+            .read(v2PluginServiceProvider)
+            .invokePlaylistImportMenu(menu.pluginId, menu.id);
+      }
     } catch (e) {
       if (!context.mounted) return;
       messenger.showSnackBar(

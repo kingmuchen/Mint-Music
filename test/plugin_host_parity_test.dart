@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mintmusic/features/plugin/application/music_source_manager.dart';
 import 'package:mintmusic/features/plugin/application/v3/v3_plugin_service.dart';
+import 'package:mintmusic/features/player/domain/models/song.dart';
 import 'package:mintmusic/features/plugin/data/plugin_service.dart';
 import 'package:mintmusic/features/plugin/domain/v2/v2_models.dart';
 import 'package:mintmusic/features/plugin/data/v3/v3_artifact_reader.dart';
@@ -351,6 +352,74 @@ ctx.entries.invalidate().then(function (value) {
         manager.getSupportedQualitiesForSourceId('am'),
         ['128k', '320k', 'flac', 'flac24bit', 'hires'],
         reason: 'v3 插件声明的音质必须能驱动播放页的音质按钮',
+      );
+    });
+
+    test('getPic 会调用 v3 插件注册的 artwork.get（酷我歌单无 img 场景）', () async {
+      SharedPreferences.setMockInitialValues({});
+      const code = r'''
+exports.manifest = {
+  manifestVersion: 3,
+  id: "test.kw-artwork",
+  name: "酷我封面",
+  version: "1.0.0",
+  engines: { hostApi: "^3.0.0", logicRuntime: "ceru-js@1" },
+  entry: { logic: { module: "logic.main" } },
+  provides: {
+    providers: [{
+      id: "kw",
+      name: "酷我音乐",
+      qualities: ["128k"],
+      protocols: ["music.search@1"]
+    }],
+    actions: [{ id: "artwork.get", title: "歌曲封面" }]
+  }
+};
+exports.activate = function(ctx) {
+  ctx.actions.register('artwork.get', function(input) {
+    var song = (input && input.song) || {};
+    var id = song.songmid || song.id || '';
+    return id ? 'https://cover.test/' + input.source + '/' + id + '.jpg' : '';
+  });
+};
+''';
+      V3PluginHost host;
+      try {
+        host = await V3PluginHost.load(
+          code: code,
+          pluginId: 'test.kw-artwork',
+        );
+      } catch (e) {
+        // Windows 测试环境没有 QuickJS 原生库，无法真正激活插件。
+        markTestSkipped('当前环境缺少 QuickJS 运行时：$e');
+        return;
+      }
+      addTearDown(host.engine.dispose);
+      expect(
+        host.actions.contains('artwork.get'),
+        isTrue,
+        reason: 'v3 插件通过 ctx.actions.register 注册的封面能力必须被宿主识别',
+      );
+
+      final pluginService = PluginService();
+      addTearDown(pluginService.dispose);
+      pluginService.v3.initializeForTest(hosts: {host.pluginId: host});
+
+      final manager = MusicSourceManager(pluginService);
+      // 酷我歌单详情（digest8 分支）不返回封面，歌曲只有 songmid。
+      final song = Song(
+        id: 'kw_228908',
+        title: '测试歌曲',
+        artist: '测试歌手',
+        album: '测试专辑',
+        duration: 200,
+        source: 'kw',
+        lx: const <String, dynamic>{'songmid': '228908'},
+      );
+      expect(
+        await manager.getPic(song),
+        'https://cover.test/kw/228908.jpg',
+        reason: '没有自带封面时必须向 v3 插件要封面，否则列表与播放页只剩占位图',
       );
     });
 

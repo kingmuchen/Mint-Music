@@ -89,6 +89,8 @@ class _PluginUiBridgeState extends ConsumerState<PluginUiBridge> {
     service.libraryImportHandler = _importTracks;
     _noticeSub = service.noticeStream.listen(_showNotice);
     _requestSub = service.uiRequestStream.listen(_handleUiRequest);
+    ref.read(v3PluginServiceProvider).playlistImportRequestHandler =
+        _openV3HostImporter;
     WidgetsBinding.instance.addPostFrameCallback((_) => _syncTheme());
   }
 
@@ -99,6 +101,7 @@ class _PluginUiBridgeState extends ConsumerState<PluginUiBridge> {
     final service = ref.read(v2PluginServiceProvider);
     service.permissionRequester = null;
     service.libraryImportHandler = null;
+    ref.read(v3PluginServiceProvider).playlistImportRequestHandler = null;
     super.dispose();
   }
 
@@ -569,7 +572,44 @@ class _PluginUiBridgeState extends ConsumerState<PluginUiBridge> {
     V2UiRequest request,
   ) async {
     if (!mounted) return;
-    final importers = service.playlistImportersFor(request.pluginId);
+    await _runHostImporter(
+      data: request.data,
+      importers: service.playlistImportersFor(request.pluginId),
+      invoke: (importerId, input) => service.invokePlaylistImporter(
+        request.pluginId,
+        importerId,
+        input,
+      ),
+    );
+  }
+
+  /// v3 插件 `ctx.ui.playlistImport.open()` 的入口（由 V3PluginService 回调）。
+  Future<void> _openV3HostImporter(
+    String pluginId,
+    Map<String, dynamic> data,
+  ) async {
+    if (!mounted) return;
+    final service = ref.read(v3PluginServiceProvider);
+    await _runHostImporter(
+      data: data,
+      importers: service.playlistImportersFor(pluginId),
+      invoke: (importerId, input) => service.invokePlaylistImporter(
+        pluginId,
+        importerId,
+        input,
+      ),
+    );
+  }
+
+  Future<void> _runHostImporter({
+    required Map<String, dynamic> data,
+    required List<V2PlaylistImporter> importers,
+    required Future<Map<String, dynamic>> Function(
+      String importerId,
+      Map<String, dynamic> input,
+    ) invoke,
+  }) async {
+    if (!mounted) return;
     if (importers.isEmpty) {
       _showNotice({
         'message': '插件未声明可用的歌单导入来源',
@@ -577,14 +617,14 @@ class _PluginUiBridgeState extends ConsumerState<PluginUiBridge> {
       });
       return;
     }
-    final requestedId = request.data['importerId']?.toString();
+    final requestedId = data['importerId']?.toString();
     final matched = importers
         .where((importer) => importer.id == requestedId)
         .firstOrNull;
     final input = await _showPluginImporterDialog(
       importers: matched != null ? [matched] : importers,
-      title: request.data['title']?.toString() ?? '导入平台歌单',
-      initialValue: request.data['initialValue']?.toString() ??
+      title: data['title']?.toString() ?? '导入平台歌单',
+      initialValue: data['initialValue']?.toString() ??
           matched?.initialValue ??
           '',
     );
@@ -596,15 +636,11 @@ class _PluginUiBridgeState extends ConsumerState<PluginUiBridge> {
       String? cursor;
       String? pageName;
       for (var page = 0; page < 100; page++) {
-        final result = await service.invokePlaylistImporter(
-          request.pluginId,
-          importerId,
-          <String, dynamic>{
-            'value': value,
-            'limit': 300,
-            'cursor': ?cursor,
-          },
-        );
+        final result = await invoke(importerId, <String, dynamic>{
+          'value': value,
+          'limit': 300,
+          'cursor': ?cursor,
+        });
         final pageItems = result['items'] as List? ?? const <dynamic>[];
         items.addAll(pageItems);
         pageName ??= result['name']?.toString();

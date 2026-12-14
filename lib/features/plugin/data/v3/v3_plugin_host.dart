@@ -35,6 +35,7 @@ class V3PluginHost {
   Map<String, List<String>> get providerMethods =>
       Map.unmodifiable(_providerMethods);
   Set<String> get actions => Set.unmodifiable(_actions);
+  Set<String> get playlistImporters => Set.unmodifiable(_importers);
   List<String> get supportedSources => manifest.providerIds;
 
   /// 清单里声明的音源（含各自音质列表），缓存以免每次播放都重新解析。
@@ -266,6 +267,33 @@ class V3PluginHost {
         '${_js(jsonEncode(input))}, ${_js(jsonEncode(effectiveOperation))})';
     return engine.callPluginMethod(expr,
         timeout: const Duration(seconds: 60));
+  }
+
+  /// 调用 `ctx.playlistImporters.register()` 注册的分页歌单导入器。
+  ///
+  /// v3 复用 v2 前导的 `__mintV2Importers` 注册表（[V2PluginHost] 同款解析），
+  /// 因此直接走同一个求值表达式即可。
+  Future<Map<String, dynamic>> invokePlaylistImporter(
+    String importerId,
+    Map<String, dynamic> input,
+  ) async {
+    if (!isActivated) throw StateError('插件尚未激活');
+    if (!_importers.contains(importerId)) {
+      throw StateError('Playlist importer not registered: $importerId');
+    }
+    final raw = await engine.callPluginMethod(
+      '__mintV2InvokeImporter(${_js(importerId)}, ${_js(jsonEncode(input))})',
+      timeout: const Duration(seconds: 60),
+    );
+    if (raw == null || raw == 'null') {
+      return <String, dynamic>{'items': <dynamic>[]};
+    }
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is Map<String, dynamic>) return decoded;
+      if (decoded is List) return <String, dynamic>{'items': decoded};
+    } catch (_) {}
+    return <String, dynamic>{'items': <dynamic>[]};
   }
 
   /// 导出 Guest 的 bootstrap 模块源码，供 Guest 的独立运行时加载。

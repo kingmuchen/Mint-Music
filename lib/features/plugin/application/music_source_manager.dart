@@ -1959,7 +1959,7 @@ class MusicSourceManager {
     // v2 对齐 CeruMusic：优先向插件要「新鲜」封面链接。
     // 1) artwork.get action（歌曲封面，返回纯字符串 URL）
     final musicInfo = _buildPluginMusicInfo(song, sourceId);
-    String? v2Cover;
+    String? pluginCover;
     for (final v2Host in _v2.hostsFor(sourceId)) {
       if (!v2Host.supportedSources.contains(sourceId)) continue;
       if (!v2Host.actions.contains('artwork.get')) continue;
@@ -1970,22 +1970,44 @@ class MusicSourceManager {
         });
         final cover = V2SongAdapter.parseArtwork(raw);
         if (cover != null && cover.isNotEmpty) {
-          v2Cover = cover;
+          pluginCover = cover;
           break;
         }
       } catch (e) {
         print('[MusicSourceManager] v2 artwork.get 失败: $sourceId, $e');
       }
     }
-    if (v2Cover != null && v2Cover.isNotEmpty && !excludedUrls.contains(v2Cover)) {
+    // v3 插件同样可能声明 artwork.get（洛雪兼容环境的酷我/QQ 歌单里
+    // 歌曲不带 img，只能由插件按 songmid 现场取封面）。
+    if (pluginCover == null || pluginCover.isEmpty) {
+      for (final v3Host in _orderedV3Hosts(sourceId)) {
+        if (!v3Host.actions.contains('artwork.get')) continue;
+        try {
+          final raw = await v3Host.invokeAction('artwork.get', {
+            'source': sourceId,
+            'song': musicInfo,
+          });
+          final cover = V2SongAdapter.parseArtwork(raw);
+          if (cover != null && cover.isNotEmpty) {
+            pluginCover = cover;
+            break;
+          }
+        } catch (e) {
+          print('[MusicSourceManager] v3 artwork.get 失败: $sourceId, $e');
+        }
+      }
+    }
+    if (pluginCover != null &&
+        pluginCover.isNotEmpty &&
+        !excludedUrls.contains(pluginCover)) {
       _cacheWrite(
         _coverCache,
         cacheKey,
-        v2Cover,
+        pluginCover,
         _searchResultsTTL,
         maxEntries: _maxCoverEntries,
       );
-      return v2Cover;
+      return pluginCover;
     }
 
     // 2) tracks.artwork provider（v2 标准协议：直接向插件要封面）
@@ -2080,13 +2102,8 @@ class MusicSourceManager {
       return existing;
     }
 
-    _cacheWrite<String?>(
-      _coverCache,
-      cacheKey,
-      null,
-      _searchResultsTTL,
-      maxEntries: _maxCoverEntries,
-    );
+    // 取不到时不做负缓存：插件可能随后才激活，或网络抖动后恢复，
+    // 缓存 null 会让列表在整个 TTL 内一直显示占位图。
     return null;
   }
 

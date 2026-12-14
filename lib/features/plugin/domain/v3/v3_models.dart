@@ -80,6 +80,9 @@ class V3Manifest {
   List<Map<String, dynamic>> get importerDecls =>
       _asMapList(provides['importers']);
 
+  /// v3 `ui.menus`：插件在宿主 UI 上的挂载点（如 `slot: playlist.import`）。
+  List<Map<String, dynamic>> get menuDecls => _asMapList(ui['menus']);
+
   /// v3 `provides.accounts`：插件提供的登录入口（如「卡密」）。
   List<Map<String, dynamic>> get accountDecls =>
       _asMapList(provides['accounts']);

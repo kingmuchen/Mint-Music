@@ -18,6 +18,7 @@ import '../../../shared/widgets/song_action_sheet.dart';
 import '../../../shared/widgets/song_list_item.dart';
 import '../../../shared/widgets/song_selection.dart';
 import '../application/playlist_providers.dart';
+import '../data/playlist_sort_store.dart';
 import '../domain/models/playlist.dart';
 import '../../player/application/playback_controller.dart';
 import '../../player/domain/models/song.dart';
@@ -51,6 +52,42 @@ class _LocalPlaylistDetailPageState
 
   /// 批量选择控制器（长按歌曲或右上角菜单进入）。
   final SongSelectionController _selection = SongSelectionController();
+
+  final PlaylistSortStore _sortStore = PlaylistSortStore();
+
+  @override
+  void initState() {
+    super.initState();
+    // 排序方式按歌单持久化：上次退出时的「字段 + 方向」在再次进入时恢复。
+    unawaited(_restoreSortPreference());
+  }
+
+  Future<void> _restoreSortPreference() async {
+    final preference = await _sortStore.load(widget.playlistId);
+    if (!mounted || preference == null) return;
+    final mode = SongSortMode.values.firstWhere(
+      (m) => m.name == preference.mode,
+      orElse: () => SongSortMode.addedTime,
+    );
+    setState(() {
+      _sortMode = mode;
+      _sortAscending = preference.ascending;
+      // 自定义排序已写回歌单本身，恢复时只展示保存的顺序，不进入拖拽编辑。
+      _isCustomSortMode = false;
+      if (_originalSongs.isNotEmpty) {
+        _sortedSongs = List<Song>.from(_applySort(_originalSongs));
+      }
+    });
+  }
+
+  void _persistSortPreference() {
+    unawaited(
+      _sortStore.save(
+        widget.playlistId,
+        PlaylistSortPreference(mode: _sortMode.name, ascending: _sortAscending),
+      ),
+    );
+  }
 
   @override
   void dispose() {
@@ -214,6 +251,7 @@ class _LocalPlaylistDetailPageState
           ? List<Song>.from(_originalSongs)
           : _applySort(_originalSongs);
     });
+    _persistSortPreference();
     Navigator.pop(context);
   }
 
@@ -255,6 +293,7 @@ class _LocalPlaylistDetailPageState
       _isCustomSortMode = false;
       _sortMode = SongSortMode.addedTime;
     });
+    _persistSortPreference();
   }
 
   @override
@@ -623,6 +662,7 @@ class _LocalPlaylistDetailPageState
                             setState(() {
                               _sortedSongs = _applySort(_originalSongs);
                             });
+                            _persistSortPreference();
                           },
                           child: Container(
                             padding: const EdgeInsets.symmetric(

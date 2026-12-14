@@ -221,7 +221,9 @@ var __mintV2Ctx = __mintV2MakeCtx({
   };
   ctx.ui.views = ctx.ui.views || { setState: unsupported('ui.views.setState') };
   ctx.ui.playlistImport = ctx.ui.playlistImport || {
-    open: unsupported('ui.playlistImport.open')
+    open: function (input) {
+      return __mintV2HostCall('ui.playlistImport.open', input || {});
+    }
   };
 
   // v3 AccountProvider：插件注册账号实现，宿主负责展示登录表单并持久化凭据。

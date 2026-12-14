@@ -41,8 +41,8 @@ class V3PluginService {
     // delegate 没有 v3 host，按其原有逻辑会拒绝所有权限请求。这里按 v3
     // 清单声明转授：插件声明过的权限键视为已授权；私网访问属于高危能力，
     // 必须由用户在宿主单独授权，默认拒绝。
-    _hostCallDelegate.permissionRequester = (pluginId, key, reason) async =>
-        _permissionGranted(pluginId, key);
+    _hostCallDelegate.permissionRequester =
+        (pluginId, key, reason) async => _permissionGranted(pluginId, key);
   }
 
   final Map<String, V3PluginHost> _hosts = {};
@@ -59,6 +59,7 @@ class V3PluginService {
       _updateNoticeSubscriptions = {};
   final Map<String, Map<String, dynamic>> _configs = {};
   final Map<String, Map<String, dynamic>> _storage = {};
+
   /// pluginId -> accountId -> 登录表单值（卡密等），重启后用于恢复插件内存态。
   final Map<String, Map<String, Map<String, dynamic>>> _accounts = {};
   final Map<String, List<PluginPermissionState>> _permissions = {};
@@ -100,7 +101,8 @@ class V3PluginService {
   bool _initialized = false;
 
   Map<String, V3PluginHost> get hosts => Map.unmodifiable(_hosts);
-  Map<String, String> get activationErrors => Map.unmodifiable(_activationErrors);
+  Map<String, String> get activationErrors =>
+      Map.unmodifiable(_activationErrors);
 
   /// 仅供测试：直接注入已激活宿主、Guest 信息与激活期权限声明，避免启动 JS 引擎。
   void initializeForTest({
@@ -144,8 +146,7 @@ class V3PluginService {
       final byAccount = <String, Map<String, dynamic>>{};
       value.forEach((accountId, fields) {
         if (fields is Map) {
-          byAccount[accountId.toString()] =
-              Map<String, dynamic>.from(fields);
+          byAccount[accountId.toString()] = Map<String, dynamic>.from(fields);
         }
       });
       _accounts[pluginId] = byAccount;
@@ -155,7 +156,10 @@ class V3PluginService {
       if (value is List) {
         _permissions[key] = value
             .whereType<Map>()
-            .map((e) => PluginPermissionState.fromJson(Map<String, dynamic>.from(e)))
+            .map(
+              (e) =>
+                  PluginPermissionState.fromJson(Map<String, dynamic>.from(e)),
+            )
             .toList();
       }
     });
@@ -203,9 +207,11 @@ class V3PluginService {
     await prefs.setString(_accountsKey, jsonEncode(_accounts));
     await prefs.setString(
       _permissionsKey,
-      jsonEncode(_permissions.map(
-        (key, value) => MapEntry(key, value.map((e) => e.toJson()).toList()),
-      )),
+      jsonEncode(
+        _permissions.map(
+          (key, value) => MapEntry(key, value.map((e) => e.toJson()).toList()),
+        ),
+      ),
     );
     await prefs.setString(_providerOwnersKey, jsonEncode(_providerOwners));
     await prefs.setString(_selectedGuestsKey, jsonEncode(_selectedGuests));
@@ -240,7 +246,8 @@ class V3PluginService {
     if (host == null) return const <String>[];
 
     if (host.manifest.toGuestAdapters().isNotEmpty) {
-      final guests = _guestStores[pluginId]?.guests ?? _guestInfoCache[pluginId];
+      final guests =
+          _guestStores[pluginId]?.guests ?? _guestInfoCache[pluginId];
       final guest = guests
           ?.where((g) => g.selected && g.state == GuestState.ready)
           .firstOrNull;
@@ -371,7 +378,11 @@ class V3PluginService {
     }
   }
 
-  void _bindUpdateNotice(String pluginId, PluginInfo plugin, V3PluginHost host) {
+  void _bindUpdateNotice(
+    String pluginId,
+    PluginInfo plugin,
+    V3PluginHost host,
+  ) {
     _updateNoticeSubscriptions[pluginId]?.cancel();
     _updateNoticeSubscriptions[pluginId] = host.engine.pluginNoticeStream
         .where((notice) => notice['type'] == 'update')
@@ -394,9 +405,9 @@ class V3PluginService {
       var declared = info.permissions;
       if (declared.isEmpty) {
         try {
-          declared = V3ArtifactReader.readRequired(source)
-              .manifest
-              .toV2Permissions();
+          declared = V3ArtifactReader.readRequired(
+            source,
+          ).manifest.toV2Permissions();
         } catch (_) {
           // 清单读取失败时保留空声明；宿主激活后仍以运行时清单为准。
         }
@@ -447,8 +458,10 @@ class V3PluginService {
         try {
           await host.loginAccount(entry.key, entry.value);
         } catch (e) {
-          print('[V3PluginService] 恢复账号失败 plugin=$pluginId '
-              'account=${entry.key}: $e');
+          print(
+            '[V3PluginService] 恢复账号失败 plugin=$pluginId '
+            'account=${entry.key}: $e',
+          );
         }
       }
 
@@ -481,15 +494,18 @@ class V3PluginService {
     for (final adapter in adapters) {
       final bootstrap = await host.extractBootstrapModule(adapter.bootstrap);
       if (bootstrap == null || bootstrap.isEmpty) {
-        print('[V3PluginService] 未找到 bootstrap 模块 ${adapter.bootstrap} '
-            'plugin=$pluginId');
+        print(
+          '[V3PluginService] 未找到 bootstrap 模块 ${adapter.bootstrap} '
+          'plugin=$pluginId',
+        );
         continue;
       }
       final fileName = 'v3-$pluginId-${adapter.id}.bootstrap.js';
       // 统一挂到固定槽位，Guest realm 不依赖 bootstrap 函数的全局名
       // （v3 制品里是 `const GuestLxModule = ...`，属于词法绑定）。
-      await File('$dir/$fileName')
-          .writeAsString('globalThis.__mintGuestBootstrap = $bootstrap;');
+      await File(
+        '$dir/$fileName',
+      ).writeAsString('globalThis.__mintGuestBootstrap = $bootstrap;');
       final store = GuestStore(
         pluginId: pluginId,
         adapter: adapter,
@@ -503,9 +519,67 @@ class V3PluginService {
       final saved = _selectedGuests[pluginId];
       if (saved != null) await store.select(saved);
       _guestStores[pluginId] = store;
-      print('[V3PluginService] 兼容环境 $pluginId 适配器 ${adapter.id} '
-          '已就绪，guests=${store.guests.length}');
+      print(
+        '[V3PluginService] 兼容环境 $pluginId 适配器 ${adapter.id} '
+        '已就绪，guests=${store.guests.length}',
+      );
     }
+    // GuestStore 在插件 activate 之后才建立，插件内部的 `enabledSources`
+    // 仍是激活时的空集合；这里补一次 predicate 调用让兼容环境重新同步，
+    // 否则聚合（`mix`）音源的 fanOut 目标恒为 0，搜索始终无结果。
+    if (_guestStores.containsKey(pluginId)) {
+      await refreshProviderVisibility(pluginId);
+    }
+  }
+
+  /// 让兼容环境重新同步它内部缓存的「可见音源 / 聚合目标」。
+  ///
+  /// 洛雪兼容环境把「当前选中的 LX 音源支持哪些平台」缓存在 `enabledSources`
+  /// 里，只在 `when.predicate`（`lx.provider.visibility`）被调用时才重新读取
+  /// `ctx.guests.list()`；聚合音源（`providers[].id = "mix"`）的 fanOut 目标
+  /// 正是它。CeruMusic 渲染音源列表时会逐个评估 predicate，MintMusic 没有
+  /// 这一步，因此必须在 Guest 就绪/变更后主动调用一次。
+  Future<void> refreshProviderVisibility(String pluginId) async {
+    final host = _hosts[pluginId];
+    if (host == null) return;
+    final invoked = <String>{};
+    for (final decl in host.manifest.providerDecls) {
+      final when = decl['when'];
+      if (when is! Map) continue;
+      final predicate = when['predicate']?.toString();
+      if (predicate == null || predicate.isEmpty) continue;
+      // 同一个 predicate 只需触发一次同步，重复调用只会白跑 JS。
+      if (!invoked.add(predicate) || !host.actions.contains(predicate)) {
+        continue;
+      }
+      try {
+        await host.invokeAction(predicate, {
+          'providerId': decl['id']?.toString() ?? '',
+        });
+      } catch (e) {
+        print(
+          '[V3PluginService] 刷新 Provider 可见性失败 '
+          'plugin=$pluginId predicate=$predicate: $e',
+        );
+      }
+    }
+  }
+
+  /// Guest 变更可能发生在插件的 host call 栈里（`guests.select`），
+  /// 此时直接重入 QuickJS 会破坏正在执行的 JS 上下文，延到下一个事件循环。
+  void _scheduleVisibilityRefresh(String pluginId) {
+    unawaited(
+      Future<void>.delayed(Duration.zero).then((_) async {
+        try {
+          await refreshProviderVisibility(pluginId);
+        } catch (e) {
+          print(
+            '[V3PluginService] 异步刷新 Provider 可见性失败 '
+            'plugin=$pluginId: $e',
+          );
+        }
+      }),
+    );
   }
 
   /// Guest realm 的宿主能力（http.request / http.cancel / notify）。
@@ -529,7 +603,7 @@ class V3PluginService {
       return {'ok': true};
     }
     return {
-      'error': {'code': 'UNSUPPORTED', 'message': 'Guest 不支持: $method'}
+      'error': {'code': 'UNSUPPORTED', 'message': 'Guest 不支持: $method'},
     };
   }
 
@@ -541,21 +615,20 @@ class V3PluginService {
     final store = _guestStores[pluginId];
     if (store == null) {
       return {
-        'error': {'code': 'NO_COMPAT', 'message': '未安装兼容环境'}
+        'error': {'code': 'NO_COMPAT', 'message': '未安装兼容环境'},
       };
     }
     final guestId = data['guestId']?.toString();
-    final runtime = guestId == null
-        ? store.selectedRuntime
-        : store.runtimeFor(guestId);
+    final runtime =
+        guestId == null ? store.selectedRuntime : store.runtimeFor(guestId);
     if (runtime == null) {
       return {
-        'error': {'code': 'NO_GUEST', 'message': '请先导入并选择一个洛雪音源'}
+        'error': {'code': 'NO_GUEST', 'message': '请先导入并选择一个洛雪音源'},
       };
     }
     if (data['method']?.toString() != 'musicUrl') {
       return {
-        'error': {'code': 'UNSUPPORTED', 'message': 'Guest 只提供 musicUrl'}
+        'error': {'code': 'UNSUPPORTED', 'message': 'Guest 只提供 musicUrl'},
       };
     }
     final input = data['input'] is Map
@@ -572,17 +645,14 @@ class V3PluginService {
       );
       if (url == null || !url.startsWith(RegExp(r'https?://'))) {
         return {
-          'error': {
-            'code': 'BAD_URL',
-            'message': '洛雪音源未返回有效播放地址',
-          }
+          'error': {'code': 'BAD_URL', 'message': '洛雪音源未返回有效播放地址'},
         };
       }
       return url;
     } catch (e) {
       print('[V3PluginService] guests.invoke 异常: $e');
       return {
-        'error': {'code': 'GUEST_ERROR', 'message': e.toString()}
+        'error': {'code': 'GUEST_ERROR', 'message': e.toString()},
       };
     }
   }
@@ -594,13 +664,13 @@ class V3PluginService {
   Future<Object?> _importGuestWithPicker(String pluginId) async {
     if (_guestStores[pluginId] == null) {
       return {
-        'error': {'code': 'NO_COMPAT', 'message': '未安装兼容环境'}
+        'error': {'code': 'NO_COMPAT', 'message': '未安装兼容环境'},
       };
     }
     if (!_permissionGranted(pluginId, 'guest.manage') &&
         !_permissionGranted(pluginId, 'guests.manage')) {
       return {
-        'error': {'code': 'PERMISSION_DENIED', 'message': '未声明子插件管理权限'}
+        'error': {'code': 'PERMISSION_DENIED', 'message': '未声明子插件管理权限'},
       };
     }
     try {
@@ -613,7 +683,7 @@ class V3PluginService {
       final path = picked.files.single.path;
       if (path == null || path.isEmpty) {
         return {
-          'error': {'code': 'NO_FILE', 'message': '无法读取所选文件'}
+          'error': {'code': 'NO_FILE', 'message': '无法读取所选文件'},
         };
       }
       final code = await File(path).readAsString();
@@ -622,7 +692,7 @@ class V3PluginService {
     } catch (e) {
       print('[V3PluginService] guests.import 失败: $e');
       return {
-        'error': {'code': 'IMPORT_FAILED', 'message': e.toString()}
+        'error': {'code': 'IMPORT_FAILED', 'message': e.toString()},
       };
     }
   }
@@ -667,6 +737,7 @@ class V3PluginService {
       await _saveState();
     }
     _notifyEntriesInvalidated(pluginId);
+    _scheduleVisibilityRefresh(pluginId);
     return guest;
   }
 
@@ -700,6 +771,7 @@ class V3PluginService {
     }
     await _saveState();
     _notifyEntriesInvalidated(pluginId);
+    _scheduleVisibilityRefresh(pluginId);
   }
 
   Future<void> removeGuest(String pluginId, String guestId) async {
@@ -721,6 +793,7 @@ class V3PluginService {
     }
     await _saveState();
     _notifyEntriesInvalidated(pluginId);
+    _scheduleVisibilityRefresh(pluginId);
   }
 
   /// Guest 变化会改变音质能力，通知订阅者刷新可用音质与音源列表。
@@ -730,6 +803,109 @@ class V3PluginService {
       'pluginId': pluginId,
       'data': <String, dynamic>{},
     });
+  }
+
+  // ---- UI 贡献点 -----------------------------------------------------------
+
+  /// Flutter 侧注册的歌单导入弹窗处理器。
+  ///
+  /// `ui.playlistImport.open` 必须由界面参与（选平台、粘贴链接、写入歌单）。
+  /// 与 v2 UI 桥一致：先回执 host call、再在后台打开弹窗，避免插件 action
+  /// 尚未返回时宿主又重入 JS 引擎造成互相等待。
+  void Function(String pluginId, Map<String, dynamic> data)?
+      playlistImportRequestHandler;
+
+  /// 已启用 v3 插件声明的 `slot: playlist.import` 菜单项。
+  List<V2PlaylistImportMenu> get playlistImportMenus {
+    final result = <V2PlaylistImportMenu>[];
+    for (final entry in _hosts.entries) {
+      final pluginId = entry.key;
+      final manifest = entry.value.manifest;
+      if (_enabled[pluginId] == false) continue;
+      for (final menu in manifest.menuDecls) {
+        final id = menu['id']?.toString() ?? '';
+        if (id.isEmpty || menu['slot']?.toString() != 'playlist.import') {
+          continue;
+        }
+        final when = menu['when'];
+        final kinds = when is Map ? when['kinds'] : null;
+        if (kinds is List &&
+            kinds.isNotEmpty &&
+            !kinds.contains('playlist')) {
+          continue;
+        }
+        final commandId = menu['commandId']?.toString() ?? '';
+        if (commandId.isEmpty) continue;
+        final title = menu['title']?.toString() ?? '';
+        result.add(
+          V2PlaylistImportMenu(
+            pluginId: pluginId,
+            pluginName: manifest.name,
+            id: id,
+            title: title.isNotEmpty ? title : manifest.name,
+            description: menu['description']?.toString(),
+            commandId: commandId,
+            icon: menu['icon'] is Map
+                ? Map<String, dynamic>.from(menu['icon'] as Map)
+                : null,
+          ),
+        );
+      }
+    }
+    return result;
+  }
+
+  /// 插件声明的歌单导入来源（`provides.importers`）。
+  List<V2PlaylistImporter> playlistImportersFor(String pluginId) {
+    final host = _hosts[pluginId];
+    if (host == null || _enabled[pluginId] == false) return const [];
+    return host.manifest.importerDecls
+        .map(V2PlaylistImporter.fromJson)
+        .where((importer) => importer.id.isNotEmpty)
+        .toList();
+  }
+
+  /// 打开插件导入入口：v3 的 `ui.menus[].commandId` 直接指向 action id。
+  Future<Map<String, dynamic>> invokePlaylistImportMenu(
+    String pluginId,
+    String menuId,
+  ) async {
+    final host = _hosts[pluginId];
+    if (host == null || _enabled[pluginId] == false) {
+      throw StateError('插件已停用或卸载，无法导入');
+    }
+    final menu = host.manifest.menuDecls
+        .where(
+          (m) =>
+              m['id']?.toString() == menuId &&
+              m['slot']?.toString() == 'playlist.import',
+        )
+        .firstOrNull;
+    if (menu == null) throw StateError('插件未提供该导入入口');
+    final action = menu['commandId']?.toString() ?? '';
+    if (action.isEmpty || !host.actions.contains(action)) {
+      throw StateError('插件未注册导入动作 $action');
+    }
+    final raw = await host.invokeAction(action, const <String, dynamic>{});
+    if (raw == null || raw == 'null') return <String, dynamic>{};
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is Map<String, dynamic>) return decoded;
+      return <String, dynamic>{'result': decoded};
+    } catch (_) {
+      return <String, dynamic>{'result': raw};
+    }
+  }
+
+  /// 调用插件通过 `ctx.playlistImporters.register()` 注册的分页导入器。
+  Future<Map<String, dynamic>> invokePlaylistImporter(
+    String pluginId,
+    String importerId,
+    Map<String, dynamic> input,
+  ) async {
+    final host = _hosts[pluginId];
+    if (host == null) throw StateError('插件尚未激活');
+    return host.invokePlaylistImporter(importerId, input);
   }
 
   Future<void> setEnabled(String pluginId, bool enabled) async {
@@ -794,14 +970,10 @@ class V3PluginService {
     try {
       final dir = Directory(await _pluginsDir());
       final prefix = 'v3-$pluginId-';
-      final files = dir
-          .listSync()
-          .whereType<File>()
-          .where((f) {
-            final name = f.uri.pathSegments.last;
-            return name.startsWith(prefix) && name.endsWith('.bootstrap.js');
-          })
-          .toList();
+      final files = dir.listSync().whereType<File>().where((f) {
+        final name = f.uri.pathSegments.last;
+        return name.startsWith(prefix) && name.endsWith('.bootstrap.js');
+      }).toList();
       for (final file in files) {
         await file.delete();
       }
@@ -813,15 +985,15 @@ class V3PluginService {
   V3PluginHost? getV3Provider(String sourceId, {String? method}) {
     final host = _hosts.entries
         .where((entry) => entry.value.supportedSources.contains(sourceId))
-        .firstOrNull?.value;
+        .firstOrNull
+        ?.value;
     if (host == null) return null;
     if (method != null && !host.supportsProvider(sourceId, method)) return null;
     return host;
   }
 
-  Iterable<V3PluginHost> hostsFor(String sourceId) => _hosts.values.where(
-        (host) => host.supportedSources.contains(sourceId),
-      );
+  Iterable<V3PluginHost> hostsFor(String sourceId) =>
+      _hosts.values.where((host) => host.supportedSources.contains(sourceId));
 
   /// 供 MusicSourceManager 使用的统一能力清单。
   List<Map<String, String>> get providerDescriptors {
@@ -1023,14 +1195,13 @@ class V3PluginService {
     }
   }
 
-  List<Map<String, dynamic>> _accountList(String pluginId) =>
-      (_accounts[pluginId] ?? const {}).entries
-          .map(
-            (entry) => <String, dynamic>{
-              'id': entry.key,
-              'values': entry.value,
-            },
-          )
+  List<Map<String, dynamic>> _accountList(
+    String pluginId,
+  ) =>
+      (_accounts[pluginId] ?? const {})
+          .entries
+          .map((entry) =>
+              <String, dynamic>{'id': entry.key, 'values': entry.value})
           .toList();
 
   Future<void> logoutAccount(String pluginId, String accountId) async {
@@ -1098,21 +1269,21 @@ class V3PluginService {
       final id = data['id']?.toString() ?? '';
       switch (action) {
         case 'createInstance':
-          return jsonEncode(_wasm.createInstanceFromModule(
-            data['moduleId']?.toString() ?? '',
-          ));
+          return jsonEncode(
+            _wasm.createInstanceFromModule(data['moduleId']?.toString() ?? ''),
+          );
         case 'call':
           final args = (data['args'] as List?)?.cast<Object?>() ?? const [];
-          return jsonEncode(_wasm.call(
-            id,
-            data['name']?.toString() ?? '',
-            args,
-          ));
+          return jsonEncode(
+            _wasm.call(id, data['name']?.toString() ?? '', args),
+          );
         case 'readRanges':
-          return jsonEncode(_wasm.readRanges(
-            id,
-            (data['ranges'] as List?) ?? const <dynamic>[],
-          ));
+          return jsonEncode(
+            _wasm.readRanges(
+              id,
+              (data['ranges'] as List?) ?? const <dynamic>[],
+            ),
+          );
         case 'readMemory':
           return jsonEncode(_wasm.readMemory(id));
         case 'writeMemory':
@@ -1128,9 +1299,7 @@ class V3PluginService {
           final pages = (data['pages'] as num?)?.toInt() ?? 0;
           return jsonEncode(_wasm.growMemory(id, pages));
         default:
-          return jsonEncode(<String, dynamic>{
-            'error': '未知 WASM 操作: $action',
-          });
+          return jsonEncode(<String, dynamic>{'error': '未知 WASM 操作: $action'});
       }
     } catch (e) {
       return jsonEncode(<String, dynamic>{'error': e.toString()});
@@ -1147,16 +1316,22 @@ class V3PluginService {
         final name = data['name']?.toString() ?? '';
         final host = _hosts[pluginId];
         if (host == null) {
-          return {'error': {'code': 'PLUGIN_NOT_ACTIVE', 'message': '插件尚未激活'}};
+          return {
+            'error': {'code': 'PLUGIN_NOT_ACTIVE', 'message': '插件尚未激活'},
+          };
         }
         if (name.isEmpty) {
-          return {'error': {'code': 'INVALID_NAME', 'message': 'WASM 资源名为空'}};
+          return {
+            'error': {'code': 'INVALID_NAME', 'message': 'WASM 资源名为空'},
+          };
         }
         return _wasm.instantiate(host.artifact.code, name);
       case 'server.serve':
         final serverId = data['id']?.toString() ?? '';
         if (serverId.isEmpty) {
-          return {'error': {'code': 'INVALID_ID', 'message': '服务 ID 为空'}};
+          return {
+            'error': {'code': 'INVALID_ID', 'message': '服务 ID 为空'},
+          };
         }
         final serverKey = '$pluginId:$serverId';
         final server = await _localServer.serve(
@@ -1165,8 +1340,10 @@ class V3PluginService {
           pullChunk: (token) => _pullV3ServerChunk(pluginId, token),
           abortStream: (token) => _abortV3ServerStream(pluginId, token),
         );
-        print('[V3PluginService] server.serve: plugin=$pluginId '
-            'id=$serverId url=${server['url']}');
+        print(
+          '[V3PluginService] server.serve: plugin=$pluginId '
+          'id=$serverId url=${server['url']}',
+        );
         return server;
       case 'server.close':
         final id = data['id']?.toString() ?? '';
@@ -1181,7 +1358,9 @@ class V3PluginService {
         await _saveState();
         return {'ok': true};
       case 'storage.delete':
-        (_storage[pluginId] ??= <String, dynamic>{}).remove(data['key']?.toString());
+        (_storage[pluginId] ??= <String, dynamic>{}).remove(
+          data['key']?.toString(),
+        );
         await _saveState();
         return {'ok': true};
       case 'config.set':
@@ -1236,7 +1415,7 @@ class V3PluginService {
         return _invokeGuest(pluginId, data);
       case 'guest.runGuest':
         return {
-          'error': {'code': 'UNSUPPORTED', 'message': '宿主尚未接入 runGuest'}
+          'error': {'code': 'UNSUPPORTED', 'message': '宿主尚未接入 runGuest'},
         };
       case 'ui.notify':
         _uiEventController.add({
@@ -1244,6 +1423,11 @@ class V3PluginService {
           'pluginId': pluginId,
           'data': data,
         });
+        return {'ok': true};
+      case 'ui.playlistImport.open':
+        // 回执后由 Flutter 侧打开导入弹窗；不能 await 用户操作，
+        // 否则调用的插件 action 会一直挂起。
+        playlistImportRequestHandler?.call(pluginId, data);
         return {'ok': true};
       case 'capabilities.get':
         return _capability(data['name']?.toString() ?? '');
@@ -1282,9 +1466,9 @@ class V3PluginService {
   /// 插件声明过的权限视为已授权；私网访问需要用户单独授权，默认拒绝。
   bool _permissionGranted(String pluginId, String key) {
     if (key.isEmpty) return false;
-    final matched = _declaredPermissions(pluginId)
-        .where((p) => p.key == key || p.name == key)
-        .toList();
+    final matched = _declaredPermissions(
+      pluginId,
+    ).where((p) => p.key == key || p.name == key).toList();
     if (matched.isEmpty) return false;
     if (matched.any((p) => p.name == 'network.private')) return false;
     return true;
@@ -1292,17 +1476,10 @@ class V3PluginService {
 
   List<Map<String, dynamic>> _grantedPermissions(String pluginId) {
     return _declaredPermissions(pluginId)
-        .where((p) => _permissionGranted(
-              pluginId,
-              p.key.isEmpty ? p.name : p.key,
-            ))
-        .map(
-          (p) => {
-            'key': p.key,
-            'name': p.name,
-            'status': 'granted',
-          },
+        .where(
+          (p) => _permissionGranted(pluginId, p.key.isEmpty ? p.name : p.key),
         )
+        .map((p) => {'key': p.key, 'name': p.name, 'status': 'granted'})
         .toList();
   }
 
@@ -1318,14 +1495,18 @@ class V3PluginService {
       // QuickJS（flutter_js 对重入敏感，_handleV2HostCall 也是用 Timer 绕开）。
       // 延到下一个事件循环再回填注册表，既避免破坏正在执行的 JS 上下文，
       // 也让插件的 await 立即返回。
-      unawaited(Future<void>.delayed(Duration.zero).then((_) async {
-        try {
-          await host.syncRegistrationsFromJs();
-        } catch (e) {
-          print('[V3PluginService] entries.invalidate 回填注册表失败 '
-              'plugin=$pluginId: $e');
-        }
-      }));
+      unawaited(
+        Future<void>.delayed(Duration.zero).then((_) async {
+          try {
+            await host.syncRegistrationsFromJs();
+          } catch (e) {
+            print(
+              '[V3PluginService] entries.invalidate 回填注册表失败 '
+              'plugin=$pluginId: $e',
+            );
+          }
+        }),
+      );
     }
     _uiEventController.add({
       'type': 'entriesInvalidated',
@@ -1340,14 +1521,12 @@ class V3PluginService {
   /// 空选择；与 CeruMusic 的 `readPluginSelection()` 语义保持一致——
   /// 返回结构而不是抛错，插件才能把它当作「尚未选择」处理。
   Map<String, dynamic> _currentSelection() {
-    return <String, dynamic>{
-      'selectedSource': null,
-      'selectedProvider': null,
-    };
+    return <String, dynamic>{'selectedSource': null, 'selectedProvider': null};
   }
 
   /// 宿主当前可用的音源列表（供插件的 ctx.music.sources() 使用）。
-  List<Map<String, dynamic>> _musicSources() {    final out = <Map<String, dynamic>>[];
+  List<Map<String, dynamic>> _musicSources() {
+    final out = <Map<String, dynamic>>[];
     _hosts.forEach((pluginId, host) {
       for (final providerId in host.supportedSources) {
         out.add({

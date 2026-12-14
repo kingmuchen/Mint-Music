@@ -9,6 +9,7 @@ import 'package:mintmusic/features/plugin/data/v2/plugin_artifact_reader.dart';
 import 'package:mintmusic/features/plugin/data/v3/v3_artifact_reader.dart';
 import 'package:mintmusic/features/plugin/data/v3/v3_plugin_host.dart';
 import 'package:mintmusic/features/plugin/domain/v3/v3_models.dart';
+import 'package:mintmusic/features/plugin/platform/js_engine_service.dart';
 import 'package:mintmusic/features/plugin/platform/v2_prelude.dart';
 import 'package:mintmusic/features/plugin/platform/plugin_wasm_service.dart';
 import 'package:mintmusic/features/plugin/platform/v3_lodash.dart';
@@ -50,7 +51,10 @@ void main() {
       expect(artifact.manifest.id, 'test.catalog');
       expect(artifact.manifest.providerIds, ['catalog']);
       expect(artifact.manifest.viewDecls.single['kind'], 'web');
-      expect(artifact.manifest.permissionDecls.single['name'], 'network.request');
+      expect(
+        artifact.manifest.permissionDecls.single['name'],
+        'network.request',
+      );
     });
 
     test('reads provides.accounts declarations', () {
@@ -79,7 +83,8 @@ exports.activate = function() {};
 
     test('rejects sources without a manifest', () {
       expect(
-        () => V3ArtifactReader.readRequired('module.exports = { sources: {} };'),
+        () =>
+            V3ArtifactReader.readRequired('module.exports = { sources: {} };'),
         throwsA(isA<FormatException>()),
       );
     });
@@ -92,10 +97,7 @@ exports.activate = function() {};
         ),
         isNull,
       );
-      expect(
-        V3ArtifactReader.sniffManifestVersion('var x = 1;'),
-        isNull,
-      );
+      expect(V3ArtifactReader.sniffManifestVersion('var x = 1;'), isNull);
     });
 
     test('sniffs v3 inside CeruMusic static-header container', () {
@@ -109,8 +111,10 @@ exports.activate = function() {};
       expect(artifact.manifest.isValidV3, isTrue);
     });
 
-    test('sniffs version when manifest has non-literal values and decoy text', () {
-      const complex = r'''
+    test(
+      'sniffs version when manifest has non-literal values and decoy text',
+      () {
+        const complex = r'''
 exports.manifest = {
   // manifestVersion: 2 是注释里的诱饵
   manifestVersion: 3,
@@ -122,8 +126,9 @@ exports.manifest = {
 };
 exports.activate = function() {};
 ''';
-      expect(V3ArtifactReader.sniffManifestVersion(complex), 3);
-    });
+        expect(V3ArtifactReader.sniffManifestVersion(complex), 3);
+      },
+    );
 
     test('v2 tryRead returns null for v3 instead of throwing', () {
       expect(PluginArtifactReader.tryRead(v3Sample), isNull);
@@ -171,8 +176,9 @@ exports.manifest = {
     );
 
     test('leaks no Dart syntax into the generated JavaScript', () {
-      final dartTypeAssertion =
-          RegExp(r'\b(is|as)\s+(Map|List|String|Object|num|int|double|bool)\b');
+      final dartTypeAssertion = RegExp(
+        r'\b(is|as)\s+(Map|List|String|Object|num|int|double|bool)\b',
+      );
       expect(dartTypeAssertion.hasMatch(activation), isFalse);
       expect(dartTypeAssertion.hasMatch(V3Prelude.activateExpression), isFalse);
     });
@@ -185,7 +191,10 @@ exports.manifest = {
       }
       final dir = await Directory.systemTemp.createTemp('mintmusic-v3-js');
       addTearDown(() => dir.delete(recursive: true));
-      for (final entry in {'prelude': activation, 'activate': V3Prelude.activateExpression}.entries) {
+      for (final entry in {
+        'prelude': activation,
+        'activate': V3Prelude.activateExpression,
+      }.entries) {
         final file = File('${dir.path}/${entry.key}.js');
         await file.writeAsString(entry.value);
         final check = await Process.run('node', ['--check', file.path]);
@@ -200,10 +209,12 @@ exports.manifest = {
     test('reads embedded base64 wasm resources from plugin source', () {
       const code = 'const resources = {"temari.wasm":'
           '{"type":"base64","value":"AGFzbQ=="}};';
-      expect(
-        PluginWasmService.extractResource(code, 'temari.wasm'),
-        <int>[0, 0x61, 0x73, 0x6d],
-      );
+      expect(PluginWasmService.extractResource(code, 'temari.wasm'), <int>[
+        0,
+        0x61,
+        0x73,
+        0x6d,
+      ]);
       expect(
         () => PluginWasmService.extractResource(code, 'missing.wasm'),
         throwsA(isA<StateError>()),
@@ -264,8 +275,10 @@ Promise.all([
       expect(result[4], isFalse);
     });
 
-    test('lodash compatibility layer matches common lodash behaviour', () async {
-      final out = await runNode('''
+    test(
+      'lodash compatibility layer matches common lodash behaviour',
+      () async {
+        final out = await runNode('''
 ${V3Lodash.source}
 var _ = globalThis.__mintLodash;
 console.log(JSON.stringify({
@@ -284,22 +297,23 @@ console.log(JSON.stringify({
   merged: _.merge({ a: 1 }, { b: 2 })
 }));
 ''');
-      final result = out as Map<String, dynamic>;
-      expect(result['trim'], 'a');
-      expect(result['lower'], 'abc');
-      expect(result['camel'], 'helloWorld');
-      expect(result['uniq'], [1, 2]);
-      expect(result['chunk'], [
-        [1, 2],
-        [3]
-      ]);
-      expect(result['pick'], {'a': 1});
-      expect(result['groups'], ['odd', 'even']);
-      expect(result['padded'], '007');
-      expect(result['sorted'], [1, 2, 3]);
-      expect(result['isEmpty'], isTrue);
-      expect(result['merged'], {'a': 1, 'b': 2});
-    });
+        final result = out as Map<String, dynamic>;
+        expect(result['trim'], 'a');
+        expect(result['lower'], 'abc');
+        expect(result['camel'], 'helloWorld');
+        expect(result['uniq'], [1, 2]);
+        expect(result['chunk'], [
+          [1, 2],
+          [3],
+        ]);
+        expect(result['pick'], {'a': 1});
+        expect(result['groups'], ['odd', 'even']);
+        expect(result['padded'], '007');
+        expect(result['sorted'], [1, 2, 3]);
+        expect(result['isEmpty'], isTrue);
+        expect(result['merged'], {'a': 1, 'b': 2});
+      },
+    );
     test('exposes the full v3 PluginContext surface', () async {
       final out = await runNode('''
 globalThis.__mintV2MakeCtx = function (cfg) {
@@ -400,8 +414,9 @@ console.log(JSON.stringify({
     });
 
     test('registers v3 account providers and completes form login', () async {
-      await File('${dir.path}/bootstrap.js')
-          .writeAsString(V2Prelude.bootstrap());
+      await File(
+        '${dir.path}/bootstrap.js',
+      ).writeAsString(V2Prelude.bootstrap());
       await File('${dir.path}/activation.js').writeAsString(activation);
       final script = File('${dir.path}/account_probe.js');
       await script.writeAsString(r'''
@@ -442,25 +457,29 @@ ctx.accounts.register('am-card', {
         stderrEncoding: utf8,
       );
       expect(run.exitCode, 0, reason: run.stderr.toString());
-      final out = jsonDecode(run.stdout.toString().trim()) as Map<String, dynamic>;
+      final out =
+          jsonDecode(run.stdout.toString().trim()) as Map<String, dynamic>;
       expect(out['error'], isNull);
       final registered = out['registered'] as Map<String, dynamic>;
       expect(registered['method'], 'form');
       expect(registered['card'], 'MY-CARD-123');
       expect(registered['hasSignal'], isTrue);
-      expect((out['result'] as Map<String, dynamic>)['credential'],
-          'MY-CARD-123');
+      expect(
+        (out['result'] as Map<String, dynamic>)['credential'],
+        'MY-CARD-123',
+      );
     });
 
-    test('account login passes form values as JS objects, not JSON strings',
-        () async {
-      final expr = V3PluginHost.accountLoginExpression(
-        'am-card',
-        {'card': 'MY-CARD-123'},
-        {'id': 'op-1'},
-      );
-      final script = File('${dir.path}/login_expression_probe.js');
-      await script.writeAsString('''
+    test(
+      'account login passes form values as JS objects, not JSON strings',
+      () async {
+        final expr = V3PluginHost.accountLoginExpression(
+          'am-card',
+          {'card': 'MY-CARD-123'},
+          {'id': 'op-1'},
+        );
+        final script = File('${dir.path}/login_expression_probe.js');
+        await script.writeAsString('''
 globalThis.__mintV3AccountLogin = function (id, values, operation) {
   console.log(JSON.stringify({
     id: id,
@@ -472,32 +491,37 @@ globalThis.__mintV3AccountLogin = function (id, values, operation) {
 };
 $expr
 ''');
-      final run = await Process.run(
-        'node',
-        [script.path],
-        stdoutEncoding: utf8,
-        stderrEncoding: utf8,
-      );
-      expect(run.exitCode, 0, reason: run.stderr.toString());
-      final out = jsonDecode(run.stdout.toString().trim()) as Map<String, dynamic>;
-      expect(out['id'], 'am-card');
-      expect(out['valueType'], 'object');
-      expect(out['card'], 'MY-CARD-123');
-      expect(out['operationType'], 'object');
-      expect(out['operationId'], 'op-1');
-    });
+        final run = await Process.run(
+          'node',
+          [script.path],
+          stdoutEncoding: utf8,
+          stderrEncoding: utf8,
+        );
+        expect(run.exitCode, 0, reason: run.stderr.toString());
+        final out =
+            jsonDecode(run.stdout.toString().trim()) as Map<String, dynamic>;
+        expect(out['id'], 'am-card');
+        expect(out['valueType'], 'object');
+        expect(out['card'], 'MY-CARD-123');
+        expect(out['operationType'], 'object');
+        expect(out['operationId'], 'op-1');
+      },
+    );
 
-    test('dispatches v3 provider methods with the documented argument shapes',
-        () async {
-      // v3 Provider 协议与 v2 有出入：tracks.suggest 收字符串、
-      // tracks.hotSearch / playlists.categories / charts.list 只收 operation、
-      // tracks.resolve 收 (resource, quality, operation)。
-      // 宿主派发错位会让插件拿到 undefined 再调用，表现为 "not a function"。
-      await File('${dir.path}/bootstrap.js').writeAsString(V2Prelude.bootstrap());
-      await File('${dir.path}/activation.js').writeAsString(activation);
+    test(
+      'dispatches v3 provider methods with the documented argument shapes',
+      () async {
+        // v3 Provider 协议与 v2 有出入：tracks.suggest 收字符串、
+        // tracks.hotSearch / playlists.categories / charts.list 只收 operation、
+        // tracks.resolve 收 (resource, quality, operation)。
+        // 宿主派发错位会让插件拿到 undefined 再调用，表现为 "not a function"。
+        await File(
+          '${dir.path}/bootstrap.js',
+        ).writeAsString(V2Prelude.bootstrap());
+        await File('${dir.path}/activation.js').writeAsString(activation);
 
-      final script = File('${dir.path}/probe.js');
-      await script.writeAsString(r'''
+        final script = File('${dir.path}/probe.js');
+        await script.writeAsString(r'''
 globalThis.sendMessage = function () {};
 var recorded = [];
 var fs = require('fs');
@@ -562,55 +586,60 @@ invoke('tracks.search', [
   .then(function () { console.log(JSON.stringify(recorded)); })
   .catch(function (e) { console.log('ERROR:' + (e && (e.stack || e.message))); });
 ''');
-      final result = await Process.run(
-        'node',
-        [script.path],
-        stdoutEncoding: utf8,
-        stderrEncoding: utf8,
-      );
-      expect(result.exitCode, 0, reason: result.stderr.toString());
-      final out = result.stdout.toString().trim();
-      expect(out, isNot(startsWith('ERROR:')), reason: out);
+        final result = await Process.run(
+          'node',
+          [script.path],
+          stdoutEncoding: utf8,
+          stderrEncoding: utf8,
+        );
+        expect(result.exitCode, 0, reason: result.stderr.toString());
+        final out = result.stdout.toString().trim();
+        expect(out, isNot(startsWith('ERROR:')), reason: out);
 
-      final recorded = (jsonDecode(out) as List<dynamic>)
-          .cast<Map<String, dynamic>>();
-      List<dynamic> byMethod(String name) => recorded
-          .firstWhere((entry) => entry['method'] == name)['args'] as List<dynamic>;
+        final recorded =
+            (jsonDecode(out) as List<dynamic>).cast<Map<String, dynamic>>();
+        List<dynamic> byMethod(String name) =>
+            recorded.firstWhere((entry) => entry['method'] == name)['args']
+                as List<dynamic>;
 
-      final search = byMethod('tracks.search');
-      expect(search[0], {
-        'query': 'jay',
-        'kinds': ['track'],
-        'filters': <String, dynamic>{},
-        'limit': 30,
-      });
-      expect(search[1], isA<Map<String, dynamic>>());
+        final search = byMethod('tracks.search');
+        expect(search[0], {
+          'query': 'jay',
+          'kinds': ['track'],
+          'filters': <String, dynamic>{},
+          'limit': 30,
+        });
+        expect(search[1], isA<Map<String, dynamic>>());
 
-      // suggest 必须是字符串，不是 {query} 对象
-      final suggest = byMethod('tracks.suggest');
-      expect(suggest[0], 'jay');
-      expect(suggest[1], isA<Map<String, dynamic>>());
+        // suggest 必须是字符串，不是 {query} 对象
+        final suggest = byMethod('tracks.suggest');
+        expect(suggest[0], 'jay');
+        expect(suggest[1], isA<Map<String, dynamic>>());
 
-      // hotSearch / categories / charts 只接收 operation
-      expect(byMethod('tracks.hotSearch').length, 1);
-      expect(byMethod('playlists.categories').length, 1);
-      expect(byMethod('charts.list').length, 1);
+        // hotSearch / categories / charts 只接收 operation
+        expect(byMethod('tracks.hotSearch').length, 1);
+        expect(byMethod('playlists.categories').length, 1);
+        expect(byMethod('charts.list').length, 1);
 
-      // resolve 收 (resource, quality, operation)
-      final resolveArgs = byMethod('tracks.resolve');
-      expect(resolveArgs.length, 3);
-      expect((resolveArgs[0] as Map<String, dynamic>)['id'], '1');
-      expect(resolveArgs[1], '320k');
-      expect(resolveArgs[2], isA<Map<String, dynamic>>());
-    });
+        // resolve 收 (resource, quality, operation)
+        final resolveArgs = byMethod('tracks.resolve');
+        expect(resolveArgs.length, 3);
+        expect((resolveArgs[0] as Map<String, dynamic>)['id'], '1');
+        expect(resolveArgs[1], '320k');
+        expect(resolveArgs[2], isA<Map<String, dynamic>>());
+      },
+    );
 
-    test('server.serve drains ReadableStream bodies without deadlocking', () async {
-      await File('${dir.path}/bootstrap.js')
-          .writeAsString(V2Prelude.bootstrap());
-      await File('${dir.path}/activation.js').writeAsString(activation);
+    test(
+      'server.serve drains ReadableStream bodies without deadlocking',
+      () async {
+        await File(
+          '${dir.path}/bootstrap.js',
+        ).writeAsString(V2Prelude.bootstrap());
+        await File('${dir.path}/activation.js').writeAsString(activation);
 
-      final script = File('${dir.path}/server_probe.js');
-      await script.writeAsString(r'''
+        final script = File('${dir.path}/server_probe.js');
+        await script.writeAsString(r'''
 globalThis.sendMessage = function (type, payload) {
   if (type !== 'v2HostCall') return;
   var call = JSON.parse(payload);
@@ -665,31 +694,37 @@ ctx.server.serve(function (request) {
   console.log(JSON.stringify({ error: e.message || String(e) }));
 });
 ''');
-      final run = await Process.run(
-        'node',
-        [script.path],
-        stdoutEncoding: utf8,
-        stderrEncoding: utf8,
-      );
-      expect(run.exitCode, 0, reason: run.stderr.toString());
-      final out = jsonDecode(run.stdout.toString().trim()) as Map<String, dynamic>;
-      expect(out['error'], isNull, reason: out.toString());
-      expect(out['hasRandomUUID'], isTrue);
-      expect(out['url'], 'http://127.0.0.1:45678');
-      expect(out['status'], 206);
-      expect((out['headers'] as Map<String, dynamic>)['content-type'],
-          'audio/mp4');
-      expect(out['body'], 'AQI=');
-    });
+        final run = await Process.run(
+          'node',
+          [script.path],
+          stdoutEncoding: utf8,
+          stderrEncoding: utf8,
+        );
+        expect(run.exitCode, 0, reason: run.stderr.toString());
+        final out =
+            jsonDecode(run.stdout.toString().trim()) as Map<String, dynamic>;
+        expect(out['error'], isNull, reason: out.toString());
+        expect(out['hasRandomUUID'], isTrue);
+        expect(out['url'], 'http://127.0.0.1:45678');
+        expect(out['status'], 206);
+        expect(
+          (out['headers'] as Map<String, dynamic>)['content-type'],
+          'audio/mp4',
+        );
+        expect(out['body'], 'AQI=');
+      },
+    );
 
-    test('server.serve streams bodies on demand and aborts on disconnect',
-        () async {
-      await File('${dir.path}/bootstrap.js')
-          .writeAsString(V2Prelude.bootstrap());
-      await File('${dir.path}/activation.js').writeAsString(activation);
+    test(
+      'server.serve streams bodies on demand and aborts on disconnect',
+      () async {
+        await File(
+          '${dir.path}/bootstrap.js',
+        ).writeAsString(V2Prelude.bootstrap());
+        await File('${dir.path}/activation.js').writeAsString(activation);
 
-      final script = File('${dir.path}/server_stream_probe.js');
-      await script.writeAsString(r'''
+        final script = File('${dir.path}/server_stream_probe.js');
+        await script.writeAsString(r'''
 globalThis.sendMessage = function (type, payload) {
   if (type !== 'v2HostCall') return;
   var call = JSON.parse(payload);
@@ -767,37 +802,43 @@ ctx.server.serve(function (request) {
   console.log(JSON.stringify({ error: e.message || String(e) }));
 });
 ''');
-      final run = await Process.run(
-        'node',
-        [script.path],
-        stdoutEncoding: utf8,
-        stderrEncoding: utf8,
-      );
-      expect(run.exitCode, 0, reason: run.stderr.toString());
-      final out = jsonDecode(run.stdout.toString().trim()) as Map<String, dynamic>;
-      expect(out['error'], isNull, reason: out.toString());
-      // 响应头先返回，音频体留待宿主逐片拉取。
-      final head = out['head'] as Map<String, dynamic>;
-      expect(head['status'], 206);
-      expect(head['stream'], isTrue);
-      expect(head['body'], '');
-      expect((head['headers'] as Map<String, dynamic>)['content-type'],
-          'audio/mp4');
-      expect(out['first'], {'done': false, 'data': 'AQ=='});
-      expect(out['second'], {'done': false, 'data': 'Ag=='});
-      expect(out['third'], {'done': true});
-      // abort 后读取立即结束，且插件的 cancel 被调用（停止解码）。
-      expect(out['afterAbort'], {'done': true});
-      expect(out['cancelled'], 1);
-    });
+        final run = await Process.run(
+          'node',
+          [script.path],
+          stdoutEncoding: utf8,
+          stderrEncoding: utf8,
+        );
+        expect(run.exitCode, 0, reason: run.stderr.toString());
+        final out =
+            jsonDecode(run.stdout.toString().trim()) as Map<String, dynamic>;
+        expect(out['error'], isNull, reason: out.toString());
+        // 响应头先返回，音频体留待宿主逐片拉取。
+        final head = out['head'] as Map<String, dynamic>;
+        expect(head['status'], 206);
+        expect(head['stream'], isTrue);
+        expect(head['body'], '');
+        expect(
+          (head['headers'] as Map<String, dynamic>)['content-type'],
+          'audio/mp4',
+        );
+        expect(out['first'], {'done': false, 'data': 'AQ=='});
+        expect(out['second'], {'done': false, 'data': 'Ag=='});
+        expect(out['third'], {'done': true});
+        // abort 后读取立即结束，且插件的 cancel 被调用（停止解码）。
+        expect(out['afterAbort'], {'done': true});
+        expect(out['cancelled'], 1);
+      },
+    );
 
-    test('wasm.instantiate exposes host exports and WebAssembly.Instance',
-        () async {
-      await File('${dir.path}/bootstrap.js')
-          .writeAsString(V2Prelude.bootstrap());
-      await File('${dir.path}/activation.js').writeAsString(activation);
-      final script = File('${dir.path}/wasm_probe.js');
-      await script.writeAsString(r'''
+    test(
+      'wasm.instantiate exposes host exports and WebAssembly.Instance',
+      () async {
+        await File(
+          '${dir.path}/bootstrap.js',
+        ).writeAsString(V2Prelude.bootstrap());
+        await File('${dir.path}/activation.js').writeAsString(activation);
+        final script = File('${dir.path}/wasm_probe.js');
+        await script.writeAsString(r'''
 globalThis.sendMessage = function (type, payload) {
   if (type === 'v2HostCall') {
     var call = JSON.parse(payload);
@@ -860,24 +901,27 @@ ctx.wasm.instantiate('demo.wasm', {}).then(function (result) {
   console.log(JSON.stringify({ error: e.stack || String(e) }));
 });
 ''');
-      final run = await Process.run(
-        'node',
-        [script.path],
-        stdoutEncoding: utf8,
-        stderrEncoding: utf8,
-      );
-      expect(run.exitCode, 0, reason: run.stderr.toString());
-      final out = jsonDecode(run.stdout.toString().trim()) as Map<String, dynamic>;
-      expect(out['error'], isNull, reason: out.toString());
-      expect(out['hasInstance'], isTrue);
-      expect(out['fromExports'], 7);
-      expect(out['fromInstance'], 7);
-      expect(out['memory'], [9, 0, 0, 0]);
-    });
+        final run = await Process.run(
+          'node',
+          [script.path],
+          stdoutEncoding: utf8,
+          stderrEncoding: utf8,
+        );
+        expect(run.exitCode, 0, reason: run.stderr.toString());
+        final out =
+            jsonDecode(run.stdout.toString().trim()) as Map<String, dynamic>;
+        expect(out['error'], isNull, reason: out.toString());
+        expect(out['hasInstance'], isTrue);
+        expect(out['fromExports'], 7);
+        expect(out['fromInstance'], 7);
+        expect(out['memory'], [9, 0, 0, 0]);
+      },
+    );
 
     test('wasi modules skip the guest-side _initialize replay', () async {
-      await File('${dir.path}/bootstrap.js')
-          .writeAsString(V2Prelude.bootstrap());
+      await File(
+        '${dir.path}/bootstrap.js',
+      ).writeAsString(V2Prelude.bootstrap());
       await File('${dir.path}/activation.js').writeAsString(activation);
       final script = File('${dir.path}/wasm_wasi_probe.js');
       await script.writeAsString(r'''
@@ -970,7 +1014,8 @@ ctx.wasm.instantiate('librempeg.wasm', {}).then(function (wasi) {
         stderrEncoding: utf8,
       );
       expect(run.exitCode, 0, reason: run.stderr.toString());
-      final out = jsonDecode(run.stdout.toString().trim()) as Map<String, dynamic>;
+      final out =
+          jsonDecode(run.stdout.toString().trim()) as Map<String, dynamic>;
       expect(out['error'], isNull, reason: out.toString());
       expect(out['afterWasiInit'], isEmpty);
       expect(out['afterPlainInit'], ['_initialize']);
@@ -983,8 +1028,9 @@ ctx.wasm.instantiate('librempeg.wasm', {}).then(function (wasi) {
     });
 
     test('wasm call mirrors host memory growth into the JS buffer', () async {
-      await File('${dir.path}/bootstrap.js')
-          .writeAsString(V2Prelude.bootstrap());
+      await File(
+        '${dir.path}/bootstrap.js',
+      ).writeAsString(V2Prelude.bootstrap());
       await File('${dir.path}/activation.js').writeAsString(activation);
       final script = File('${dir.path}/wasm_growth_probe.js');
       await script.writeAsString(r'''
@@ -1049,15 +1095,17 @@ ctx.wasm.instantiate('grow.wasm', {}).then(function (result) {
         stderrEncoding: utf8,
       );
       expect(run.exitCode, 0, reason: run.stderr.toString());
-      final out = jsonDecode(run.stdout.toString().trim()) as Map<String, dynamic>;
+      final out =
+          jsonDecode(run.stdout.toString().trim()) as Map<String, dynamic>;
       expect(out['error'], isNull, reason: out.toString());
       expect(out['bytes'], 8);
       expect(out['at4'], 42);
     });
 
     test('wasm typed-array writes are flushed as exact ranges', () async {
-      await File('${dir.path}/bootstrap.js')
-          .writeAsString(V2Prelude.bootstrap());
+      await File(
+        '${dir.path}/bootstrap.js',
+      ).writeAsString(V2Prelude.bootstrap());
       await File('${dir.path}/activation.js').writeAsString(activation);
       final script = File('${dir.path}/wasm_write_probe.js');
       await script.writeAsString(r'''
@@ -1111,7 +1159,8 @@ ctx.wasm.instantiate('write.wasm', {}).then(function (result) {
         stderrEncoding: utf8,
       );
       expect(run.exitCode, 0, reason: run.stderr.toString());
-      final out = jsonDecode(run.stdout.toString().trim()) as Map<String, dynamic>;
+      final out =
+          jsonDecode(run.stdout.toString().trim()) as Map<String, dynamic>;
       expect(out['error'], isNull, reason: out.toString());
       final writes = out['writes'] as List<dynamic>;
       expect(writes, hasLength(1));
@@ -1129,15 +1178,18 @@ ctx.wasm.instantiate('write.wasm', {}).then(function (result) {
   });
 
   group('V3PluginService first install', () {
-    test('loadPlugins returns a mutable list so install can replace records', () {
-      SharedPreferences.setMockInitialValues({});
-      final service = V3PluginService();
-      addTearDown(service.dispose);
-      return service.loadPlugins().then((plugins) {
-        // 首次安装时列表为空，安装流程会对其执行 removeWhere。
-        expect(() => plugins.removeWhere((_) => true), returnsNormally);
-      });
-    });
+    test(
+      'loadPlugins returns a mutable list so install can replace records',
+      () {
+        SharedPreferences.setMockInitialValues({});
+        final service = V3PluginService();
+        addTearDown(service.dispose);
+        return service.loadPlugins().then((plugins) {
+          // 首次安装时列表为空，安装流程会对其执行 removeWhere。
+          expect(() => plugins.removeWhere((_) => true), returnsNormally);
+        });
+      },
+    );
 
     test('install persists the plugin record', () async {
       SharedPreferences.setMockInitialValues({});
@@ -1208,14 +1260,18 @@ exports.modules = {
       await service.install(code: lxCompatBundle);
 
       final stored = await service.loadPlugins();
-      final plugin = stored.singleWhere((p) => p.manifestId == 'ceru.lx-environment');
+      final plugin = stored.singleWhere(
+        (p) => p.manifestId == 'ceru.lx-environment',
+      );
       expect(plugin.format, PluginFormat.v3);
       expect(plugin.isEnabled, isTrue);
       expect(plugin.isCompatEnvironment, isTrue);
       expect(plugin.guestAdapters.single.id, 'lx');
       // 「添加插件」下拉用它构造选项 value = manifestId:adapterId
-      expect('${plugin.manifestId ?? plugin.id}:${plugin.guestAdapters.single.id}',
-          'ceru.lx-environment:lx');
+      expect(
+        '${plugin.manifestId ?? plugin.id}:${plugin.guestAdapters.single.id}',
+        'ceru.lx-environment:lx',
+      );
 
       // 旧安装记录没有 guestAdapters 时，下拉会静态读取磁盘制品清单，
       // 不依赖 JS 宿主是否成功激活。
@@ -1258,19 +1314,21 @@ exports.manifest = {
 exports.activate = function(ctx) {};
 ''';
 
-    test('reads provides.guestAdapters into the shared guest adapter model',
-        () {
-      final artifact = V3ArtifactReader.readRequired(lxEnvironment);
-      final adapters = artifact.manifest.toGuestAdapters();
-      expect(adapters.length, 1);
-      expect(adapters.single.id, 'lx');
-      expect(adapters.single.title, '洛雪插件（LX）');
-      expect(adapters.single.format, 'lx');
-      expect(adapters.single.bootstrap, 'guest.lx');
-      expect(adapters.single.extensions, ['js']);
-      expect(adapters.single.compatibilityProfile, 'lx-desktop@1');
-      expect(adapters.single.badge?.label, 'LX');
-    });
+    test(
+      'reads provides.guestAdapters into the shared guest adapter model',
+      () {
+        final artifact = V3ArtifactReader.readRequired(lxEnvironment);
+        final adapters = artifact.manifest.toGuestAdapters();
+        expect(adapters.length, 1);
+        expect(adapters.single.id, 'lx');
+        expect(adapters.single.title, '洛雪插件（LX）');
+        expect(adapters.single.format, 'lx');
+        expect(adapters.single.bootstrap, 'guest.lx');
+        expect(adapters.single.extensions, ['js']);
+        expect(adapters.single.compatibilityProfile, 'lx-desktop@1');
+        expect(adapters.single.badge?.label, 'LX');
+      },
+    );
 
     test('reads the top-level guestPolicy declaration', () {
       final artifact = V3ArtifactReader.readRequired(lxEnvironment);
@@ -1314,4 +1372,154 @@ exports.activate = function(ctx) {};
       expect(source, contains('guests.invoke'));
     });
   });
+
+  group('v3 兼容环境 Provider 可见性刷新', () {
+    const aggregateSample = r'''
+exports.manifest = {
+  manifestVersion: 3,
+  id: "test.aggregate",
+  name: "聚合环境",
+  version: "3.1.1",
+  provides: {
+    providers: [
+      { id: "wy", name: "网易云音乐", when: { predicate: "lx.provider.visibility" } },
+      { id: "mix", name: "聚合", when: { predicate: "lx.provider.visibility" } },
+      { id: "flat", name: "无谓词音源" }
+    ]
+  }
+};
+exports.activate = function(ctx) {};
+''';
+
+    test('Guest 变化后调用 when.predicate，聚合音源才有 fanOut 目标', () async {
+      // 洛雪兼容环境的聚合搜索读取插件内部的 enabledSources，只有
+      // `lx.provider.visibility` 被调用时才会重新读取 ctx.guests.list()。
+      // 宿主漏掉这一步时聚合搜索恒为 0 条。
+      final artifact = V3ArtifactReader.readRequired(aggregateSample);
+      final host = _RecordingV3Host(
+        engine: JsEngineService(),
+        pluginId: artifact.manifest.id,
+        artifact: artifact,
+        actions: {'lx.provider.visibility'},
+      );
+      final service = V3PluginService();
+      addTearDown(service.dispose);
+      service.initializeForTest(hosts: {artifact.manifest.id: host});
+
+      await service.refreshProviderVisibility(artifact.manifest.id);
+
+      // 同一 predicate 只触发一次；没有 when 的音源不参与评估。
+      expect(host.invoked, ['lx.provider.visibility:wy']);
+    });
+
+    test('插件未注册该 predicate 时不发送调用', () async {
+      final artifact = V3ArtifactReader.readRequired(aggregateSample);
+      final host = _RecordingV3Host(
+        engine: JsEngineService(),
+        pluginId: artifact.manifest.id,
+        artifact: artifact,
+      );
+      final service = V3PluginService();
+      addTearDown(service.dispose);
+      service.initializeForTest(hosts: {artifact.manifest.id: host});
+
+      await service.refreshProviderVisibility(artifact.manifest.id);
+
+      expect(host.invoked, isEmpty);
+    });
+  });
+
+  group('v3 歌单导入贡献点', () {
+    const importSample = r'''
+exports.manifest = {
+  manifestVersion: 3,
+  id: "test.import",
+  name: "导入测试",
+  version: "1.0.0",
+  provides: {
+    actions: [{ id: "playlist.import.open", title: "打开歌单导入" }],
+    importers: [
+      { id: "import.tx", title: "QQ音乐", providerId: "tx" }
+    ]
+  },
+  ui: {
+    menus: [{
+      id: "playlist-import",
+      slot: "playlist.import",
+      title: "从平台歌单导入",
+      description: "选择平台，粘贴歌单链接",
+      commandId: "playlist.import.open"
+    }],
+    homeSections: [{ id: "other", title: "其他" }]
+  }
+};
+exports.activate = function(ctx) {};
+''';
+
+    test('ui.menus 聚合为歌单导入菜单，provides.importers 作为导入来源', () {
+      final artifact = V3ArtifactReader.readRequired(importSample);
+      final host = _RecordingV3Host(
+        engine: JsEngineService(),
+        pluginId: artifact.manifest.id,
+        artifact: artifact,
+        actions: {'playlist.import.open'},
+      );
+      final service = V3PluginService();
+      addTearDown(service.dispose);
+      service.initializeForTest(hosts: {artifact.manifest.id: host});
+
+      final menus = service.playlistImportMenus;
+      expect(menus, hasLength(1));
+      expect(menus.single.pluginId, 'test.import');
+      expect(menus.single.pluginName, '导入测试');
+      expect(menus.single.title, '从平台歌单导入');
+      expect(menus.single.commandId, 'playlist.import.open');
+
+      final importers = service.playlistImportersFor('test.import');
+      expect(importers, hasLength(1));
+      expect(importers.single.id, 'import.tx');
+      expect(importers.single.title, 'QQ音乐');
+    });
+
+    test('点击菜单会调用 commandId 对应的 action', () async {
+      final artifact = V3ArtifactReader.readRequired(importSample);
+      final host = _RecordingV3Host(
+        engine: JsEngineService(),
+        pluginId: artifact.manifest.id,
+        artifact: artifact,
+        actions: {'playlist.import.open'},
+      );
+      final service = V3PluginService();
+      addTearDown(service.dispose);
+      service.initializeForTest(hosts: {artifact.manifest.id: host});
+
+      await service.invokePlaylistImportMenu('test.import', 'playlist-import');
+
+      expect(host.invoked, ['playlist.import.open:null']);
+    });
+  });
+}
+
+class _RecordingV3Host extends V3PluginHost {
+  _RecordingV3Host({
+    required super.engine,
+    required super.pluginId,
+    required super.artifact,
+    this.actions = const <String>{},
+  });
+
+  @override
+  final Set<String> actions;
+
+  final List<String> invoked = <String>[];
+
+  @override
+  Future<String?> invokeAction(
+    String actionId,
+    Map<String, dynamic> input, {
+    Map<String, dynamic>? operation,
+  }) async {
+    invoked.add('$actionId:${input['providerId']}');
+    return 'true';
+  }
 }
