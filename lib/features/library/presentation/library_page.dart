@@ -367,6 +367,7 @@ class LibraryPage extends ConsumerWidget {
     if (playlist.coverImgUrl.isNotEmpty) {
       return SizedBox.expand(
         child: MusicCoverImage(
+          key: ValueKey(playlist.coverImgUrl),
           url: playlist.coverImgUrl,
           fit: BoxFit.cover,
           errorWidget: Center(

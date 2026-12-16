@@ -655,12 +655,12 @@ class _PluginUiBridgeState extends ConsumerState<PluginUiBridge> {
       if (songs.isEmpty) throw const FormatException('该导入器没有返回可导入的歌曲');
       final target = await _pickPlaylist(pageName ?? '插件导入歌单');
       if (target == null) return;
-      final repo = ref.read(playlistRepositoryProvider);
-      var added = 0;
-      for (final song in songs) {
-        if (await repo.addSongToPlaylist(target['id'].toString(), song)) added++;
-      }
-      ref.invalidate(playlistsProvider);
+      // 整批一次写盘：逐首 addSongToPlaylist 会反复读写整个歌单库，
+      // 既会卡住 UI，也会让刚创建的歌单先只出现第一首。
+      final added = await ref.read(playlistsProvider.notifier).addSongsToPlaylist(
+        target['id'].toString(),
+        songs,
+      );
       _showNotice({
         'message': '已导入 $added 首歌曲，跳过 ${songs.length - added} 首',
         'level': 'info',
@@ -783,12 +783,10 @@ class _PluginUiBridgeState extends ConsumerState<PluginUiBridge> {
     if (playlistId == null || playlistId.isEmpty) {
       throw const FormatException('目标歌单无效');
     }
-    final repo = ref.read(playlistRepositoryProvider);
-    var added = 0;
-    for (final song in songs) {
-      if (await repo.addSongToPlaylist(playlistId, song)) added++;
-    }
-    ref.invalidate(playlistsProvider);
+    final added = await ref.read(playlistsProvider.notifier).addSongsToPlaylist(
+      playlistId,
+      songs,
+    );
     return {
       'cancelled': false,
       'target': target,

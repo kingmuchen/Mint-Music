@@ -98,12 +98,19 @@ class PlaylistsNotifier extends AsyncNotifier<List<Playlist>> {
     }
   }
 
-  Future<void> addSongsToPlaylist(String playlistId, List<Song> songs) async {
+  /// 批量加歌：整批一次写盘、一次刷新，保持传入顺序。
+  Future<int> addSongsToPlaylist(String playlistId, List<Song> songs) async {
     final repo = ref.read(playlistRepositoryProvider);
-    for (final song in songs) {
-      await repo.addSongToPlaylist(playlistId, song);
+    try {
+      final added = await repo.addSongsToPlaylist(playlistId, songs);
+      ref.invalidateSelf();
+      return added;
+    } catch (e) {
+      // ignore: avoid_print
+      print('addSongsToPlaylist error: $e');
+      ref.invalidateSelf();
+      rethrow;
     }
-    ref.invalidateSelf();
   }
 
   Future<String> exportPlaylist(Playlist playlist) async {

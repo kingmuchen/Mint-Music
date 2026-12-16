@@ -6,6 +6,7 @@ import '../../discover/domain/models/playlist.dart';
 import '../../plugin/application/plugin_providers.dart';
 import '../../plugin/application/music_source_manager.dart';
 import '../../plugin/domain/plugin_types.dart';
+import '../../local/application/local_providers.dart';
 
 /// 搜索页结果类型切换标签。
 enum SearchTab { songs, playlists }
@@ -322,6 +323,52 @@ final searchResultsControllerProvider =
     StateNotifierProvider<SearchResultsNotifier, SearchResultsState>((ref) {
       return SearchResultsNotifier(ref.watch(musicSourceManagerProvider));
     });
+
+/// 歌手 / 专辑详情页的歌曲列表。
+///
+/// `Song` 没有 artistId / albumId，统一用「名称 + 音源」定位：
+/// - 在线歌曲：按名称搜索后按 artist / album 字段过滤，尽量只留该歌手或专辑的歌；
+/// - 本地歌曲：直接从本地曲库按字段过滤。
+/// family key 形如 `artist|wy|周杰伦`。
+final musicDetailSongsProvider = FutureProvider.family<List<Song>, String>((
+  ref,
+  key,
+) async {
+  final parts = key.split('|');
+  if (parts.length < 3) return const <Song>[];
+  final kind = parts[0];
+  final source = parts[1];
+  final name = parts.sublist(2).join('|').trim();
+  if (name.isEmpty) return const <Song>[];
+
+  List<Song> pick(List<Song> songs) {
+    final lower = name.toLowerCase();
+    final filtered = songs
+        .where(
+          (song) => (kind == 'artist' ? song.artist : song.album)
+              .toLowerCase()
+              .contains(lower),
+        )
+        .toList();
+    // 字段命名不一致时过滤可能过严，此时保留搜索结果本身，避免详情页空白。
+    return filtered.isEmpty ? songs : filtered;
+  }
+
+  if (source == 'local') {
+    return pick(await ref.watch(localSongsProvider.future));
+  }
+
+  await _waitPlugins(ref);
+  final manager = ref.watch(musicSourceManagerProvider);
+  final effectiveSource = source.isEmpty || source == 'all' ? 'wy' : source;
+  final songs = await manager.search(
+    name,
+    sourceId: effectiveSource,
+    page: 1,
+    limit: 60,
+  );
+  return pick(songs);
+});
 
 final aggregatedSearchProvider = FutureProvider<Map<String, List<Song>>>((
   ref,

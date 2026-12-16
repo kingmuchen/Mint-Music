@@ -157,6 +157,40 @@ class PlaylistRepository {
     }
   }
 
+  /// 批量加歌（导入歌单）：一次读、一次写，按传入顺序追加。
+  ///
+  /// 与单曲添加（新歌置顶）不同，导入必须保留平台返回的歌曲顺序；
+  /// CeruMusic 桌面端 `songListAPI.addSongs` 与移动端
+  /// `commitPlaylistImport` 都是整批按原序提交。
+  Future<int> addSongsToPlaylist(String playlistId, List<Song> songs) async {
+    if (songs.isEmpty) return 0;
+    try {
+      final playlists = await loadPlaylists();
+      final index = playlists.indexWhere((p) => p.id == playlistId);
+      if (index == -1) return 0;
+      final playlist = playlists[index];
+      final seenIds = playlist.songs.map((s) => s.id).toSet();
+      final additions = <Song>[];
+      for (final song in songs) {
+        if (seenIds.add(song.id)) additions.add(song);
+      }
+      if (additions.isEmpty) return 0;
+      playlists[index] = playlist.copyWith(
+        songs: [...playlist.songs, ...additions],
+        updateTime: DateTime.now(),
+        coverImgUrl: playlist.coverImgUrl.isEmpty
+            ? (additions.first.coverUrl ?? '')
+            : playlist.coverImgUrl,
+      );
+      await savePlaylists(playlists);
+      return additions.length;
+    } catch (e) {
+      // ignore: avoid_print
+      print('PlaylistRepository.addSongsToPlaylist error: $e');
+      rethrow;
+    }
+  }
+
   Future<void> removeSongFromPlaylist(String playlistId, String songId) async {
     final playlists = await loadPlaylists();
     final index = playlists.indexWhere((p) => p.id == playlistId);

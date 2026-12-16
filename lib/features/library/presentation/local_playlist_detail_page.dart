@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
@@ -535,14 +536,37 @@ class _LocalPlaylistDetailPageState
           const SizedBox(height: AppSpacing.lg),
           Row(
             children: [
-              Container(
-                width: 100,
-                height: 100,
-                decoration: BoxDecoration(
-                  borderRadius: BorderRadius.circular(AppRadius.lg),
-                  color: colors.surfaceVariant,
+              GestureDetector(
+                onTap: () => _changeCover(context, ref, colors, playlist),
+                child: Stack(
+                  children: [
+                    Container(
+                      width: 100,
+                      height: 100,
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(AppRadius.lg),
+                        color: colors.surfaceVariant,
+                      ),
+                      clipBehavior: Clip.antiAlias,
+                      child: _buildPlaylistCover(colors, playlist),
+                    ),
+                    Positioned(
+                      right: 4,
+                      bottom: 4,
+                      child: IgnorePointer(
+                        child: Container(
+                          padding: const EdgeInsets.all(5),
+                          decoration: BoxDecoration(
+                            color: colors.surface.withValues(alpha: 0.9),
+                            borderRadius: BorderRadius.circular(AppRadius.full),
+                          ),
+                          child: Icon(Icons.photo_camera,
+                              size: 14, color: colors.textPrimary),
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
-                child: _buildPlaylistCover(colors, playlist),
               ),
               const SizedBox(width: AppSpacing.md),
               Expanded(
@@ -763,6 +787,120 @@ class _LocalPlaylistDetailPageState
         _onSortModeChanged(mode);
       },
     );
+  }
+
+  static const _coverDirName = 'playlist_covers';
+
+  Future<Directory> _coverDirectory() async {
+    final dir = await getApplicationSupportDirectory();
+    final coverDir = Directory(
+      '${dir.path}${Platform.pathSeparator}$_coverDirName',
+    );
+    if (!await coverDir.exists()) {
+      await coverDir.create(recursive: true);
+    }
+    return coverDir;
+  }
+
+  /// 删除该歌单上一张自定义封面，避免反复更换后残留图片。
+  Future<void> _deleteOldCustomCover(String path) async {
+    final marker =
+        '${Platform.pathSeparator}$_coverDirName${Platform.pathSeparator}';
+    if (!path.contains(marker)) return;
+    try {
+      final file = File(path);
+      if (await file.exists()) await file.delete();
+    } catch (_) {
+      // 删除旧图失败不影响新封面使用
+    }
+  }
+
+  Future<void> _changeCover(
+    BuildContext context,
+    WidgetRef ref,
+    ThemeColors colors,
+    Playlist playlist,
+  ) async {
+    final action = await showModalBottomSheet<String>(
+      context: context,
+      backgroundColor: colors.surface,
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              leading: Icon(Icons.photo_library, color: colors.primary),
+              title: Text(
+                context.tr('选择本地图片作为封面'),
+                style: TextStyle(color: colors.textPrimary),
+              ),
+              onTap: () => Navigator.of(ctx).pop('pick'),
+            ),
+            if (playlist.coverImgUrl.isNotEmpty)
+              ListTile(
+                leading: Icon(Icons.restore, color: colors.textSecondary),
+                title: Text(
+                  context.tr('恢复默认封面'),
+                  style: TextStyle(color: colors.textPrimary),
+                ),
+                onTap: () => Navigator.of(ctx).pop('reset'),
+              ),
+          ],
+        ),
+      ),
+    );
+    if (!mounted || action == null) return;
+    if (action == 'pick') {
+      await _pickPlaylistCover(ref, playlist);
+    } else if (action == 'reset') {
+      await _resetPlaylistCover(ref, playlist);
+    }
+  }
+
+  Future<void> _pickPlaylistCover(WidgetRef ref, Playlist playlist) async {
+    try {
+      final result = await FilePicker.platform.pickFiles(
+        type: FileType.image,
+        allowCompression: false,
+      );
+      if (result == null || result.files.isEmpty) return;
+      final sourcePath = result.files.first.path;
+      if (sourcePath == null || sourcePath.isEmpty) return;
+
+      final bytes = await File(sourcePath).readAsBytes();
+      if (bytes.isEmpty) return;
+
+      // 文件选择器返回的路径可能是临时文件，复制到应用目录保证持久化。
+      // 文件名带时间戳：MusicCoverImage 以路径为缓存键，路径变化才会重新读取。
+      final coverDir = await _coverDirectory();
+      final dot = sourcePath.lastIndexOf('.');
+      var ext = dot > 0 ? sourcePath.substring(dot).toLowerCase() : '.jpg';
+      if (!const {'.jpg', '.jpeg', '.png', '.webp'}.contains(ext)) ext = '.jpg';
+      final target = File(
+        '${coverDir.path}${Platform.pathSeparator}playlist_cover_${playlist.id}_${DateTime.now().millisecondsSinceEpoch}$ext',
+      );
+      await target.writeAsBytes(bytes, flush: true);
+
+      // 写回共享的 playlistsProvider：详情页与「我的歌单」卡片都会随之刷新。
+      await ref.read(playlistsProvider.notifier).updatePlaylist(
+            playlist.copyWith(coverImgUrl: target.path),
+          );
+      await _deleteOldCustomCover(playlist.coverImgUrl);
+      _showMessage('封面已更新');
+    } catch (e) {
+      // ignore: avoid_print
+      print('修改歌单封面失败: $e');
+      _showMessage('修改封面失败: $e');
+    }
+  }
+
+  Future<void> _resetPlaylistCover(WidgetRef ref, Playlist playlist) async {
+    final oldCover = playlist.coverImgUrl;
+    await ref.read(playlistsProvider.notifier).updatePlaylist(
+          playlist.copyWith(coverImgUrl: ''),
+        );
+    await _deleteOldCustomCover(oldCover);
+    _showMessage('已恢复默认封面');
   }
 
   Widget _buildPlaylistCover(ThemeColors colors, Playlist playlist) {

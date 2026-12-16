@@ -7,6 +7,7 @@ import 'package:go_router/go_router.dart';
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:palette_generator/palette_generator.dart';
 import '../../../core/l10n/l10n.dart';
+import '../../../core/constants/app_routes.dart';
 import '../../../core/performance/quality_budget.dart';
 import '../../../core/theme/app_colors.dart';
 import '../../../shared/widgets/share_preview_dialog.dart';
@@ -569,6 +570,20 @@ class _LyricPageState extends ConsumerState<LyricPage> {
     });
   }
 
+  /// 歌词页三点菜单的「查看歌手」跳转。
+  void _viewArtist(Song song) {
+    final name = song.artist.trim();
+    if (name.isEmpty) return;
+    context.push(
+      AppRoutes.artistDetailPath(name),
+      extra: {
+        'name': name,
+        'source': song.source ?? 'wy',
+        'coverUrl': song.coverUrl,
+      },
+    );
+  }
+
   void _showMoreMenu(Song? song) {
     if (song == null) return;
     showModalBottomSheet(
@@ -625,6 +640,21 @@ class _LyricPageState extends ConsumerState<LyricPage> {
                   _showSpeedPicker();
                 },
               ),
+              if (song.artist.trim().isNotEmpty)
+                ListTile(
+                  leading: const Icon(
+                    Icons.person_outline,
+                    color: AppColors.textSecondary,
+                  ),
+                  title: Text(
+                    context.tr('查看歌手'),
+                    style: const TextStyle(color: AppColors.textPrimary),
+                  ),
+                  onTap: () {
+                    Navigator.pop(ctx);
+                    _viewArtist(song);
+                  },
+                ),
               ListTile(
                 leading: const Icon(
                   Icons.share,

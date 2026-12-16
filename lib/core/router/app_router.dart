@@ -4,6 +4,7 @@ import '../../app/app_shell.dart';
 import '../../features/discover/presentation/discover_page.dart';
 import '../../features/discover/presentation/search_page.dart';
 import '../../features/discover/presentation/playlist_detail_page.dart';
+import '../../features/discover/presentation/music_detail_page.dart';
 import '../../features/library/presentation/library_page.dart';
 import '../../features/library/presentation/local_playlist_detail_page.dart';
 import '../../features/library/presentation/recently_played_page.dart';
@@ -16,6 +17,42 @@ import '../../features/settings/presentation/settings_page.dart';
 import '../../features/player/presentation/full_player_page.dart';
 import '../../features/player/presentation/lyric_page.dart';
 import '../constants/app_routes.dart';
+
+/// 歌手/专辑详情页共用的右侧滑入转场，风格与歌单详情一致。
+CustomTransitionPage<void> _musicDetailPage({
+  required GoRouterState state,
+  required Widget child,
+}) {
+  return CustomTransitionPage<void>(
+    key: state.pageKey,
+    child: child,
+    transitionDuration: const Duration(milliseconds: 220),
+    reverseTransitionDuration: const Duration(milliseconds: 180),
+    transitionsBuilder: (context, animation, secondaryAnimation, child) {
+      return SlideTransition(
+        position: Tween<Offset>(
+          begin: const Offset(1, 0),
+          end: Offset.zero,
+        ).animate(
+          CurvedAnimation(parent: animation, curve: Curves.easeOutCubic),
+        ),
+        child: child,
+      );
+    },
+  );
+}
+
+/// 优先使用跳转时携带的名称；直接打开 URL 时从路径参数解码。
+String _detailName(GoRouterState state, Map<String, dynamic> extra) {
+  final fromExtra = extra['name'];
+  if (fromExtra is String && fromExtra.isNotEmpty) return fromExtra;
+  final raw = state.pathParameters['id'] ?? '';
+  try {
+    return Uri.decodeComponent(raw);
+  } catch (_) {
+    return raw;
+  }
+}
 
 final appRouter = GoRouter(
   initialLocation: AppRoutes.discover,
@@ -159,6 +196,23 @@ final appRouter = GoRouter(
               child: child,
             );
           },
+        );
+      },
+    ),
+    GoRoute(
+      path: AppRoutes.artistDetail,
+      pageBuilder: (context, state) {
+        final extra = state.extra is Map
+            ? Map<String, dynamic>.from(state.extra as Map)
+            : <String, dynamic>{};
+        return _musicDetailPage(
+          state: state,
+          child: MusicDetailPage(
+            name: _detailName(state, extra),
+            kind: 'artist',
+            source: extra['source']?.toString() ?? 'wy',
+            coverUrl: extra['coverUrl']?.toString(),
+          ),
         );
       },
     ),

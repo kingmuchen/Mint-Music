@@ -293,6 +293,14 @@ class _SongActionSheetState extends ConsumerState<SongActionSheet> {
                     onTap: _download,
                     skipPop: true,
                   ),
+                  if (widget.song.artist.trim().isNotEmpty)
+                    _buildActionItem(
+                      colors: colors,
+                      icon: Icons.person_outline,
+                      label: context.tr('查看歌手'),
+                      onTap: _viewArtist,
+                      skipPop: true,
+                    ),
                   _buildShareItem(colors),
                   _buildSpeedItem(colors),
                   const SleepTimerMenuTile(),
@@ -335,6 +343,14 @@ class _SongActionSheetState extends ConsumerState<SongActionSheet> {
                     onTap: () => _showAddToPlaylist(colors, playlistsAsync),
                     skipPop: true,
                   ),
+                  if (widget.song.artist.trim().isNotEmpty)
+                    _buildActionItem(
+                      colors: colors,
+                      icon: Icons.person_outline,
+                      label: context.tr('查看歌手'),
+                      onTap: _viewArtist,
+                      skipPop: true,
+                    ),
                   _buildShareItem(colors),
                   _buildFavoriteItem(colors),
                   if (widget.showDelete && widget.onDelete != null)
@@ -369,6 +385,28 @@ class _SongActionSheetState extends ConsumerState<SongActionSheet> {
           ),
         ),
       ),
+    );
+  }
+
+  /// 从三点菜单跳转歌手详情页。
+  ///
+  /// 先保存根导航器 context 再 pop，避免弹层关闭后原 context 失效。
+  void _viewArtist() {
+    final song = widget.song;
+    final name = song.artist.trim();
+    if (name.isEmpty) return;
+
+    final navContext = Navigator.of(context, rootNavigator: true).context;
+    if (mounted) Navigator.pop(context);
+    if (!navContext.mounted) return;
+
+    navContext.push(
+      AppRoutes.artistDetailPath(name),
+      extra: {
+        'name': name,
+        'source': song.source ?? 'wy',
+        'coverUrl': song.coverUrl,
+      },
     );
   }
 
